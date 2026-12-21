@@ -55,6 +55,22 @@ pub fn open() -> Result<Connection, String> {
 pub fn migrate(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(SCHEMA)
         .map_err(|e| format!("建表失败: {e}"))?;
+    // 旧库升级：记录运行所属进程号（跨进程判断孤儿运行用）
+    let has_owner = conn
+        .prepare("PRAGMA table_info(task_runs)")
+        .and_then(|mut st| {
+            let v: Vec<String> = st
+                .query_map([], |r| r.get::<_, String>(1))?
+                .flatten()
+                .collect();
+            Ok(v)
+        })
+        .map(|v| v.iter().any(|c| c == "owner_pid"))
+        .unwrap_or(true);
+    if !has_owner {
+        conn.execute("ALTER TABLE task_runs ADD COLUMN owner_pid INTEGER", [])
+            .map_err(|e| format!("升级任务运行表失败: {e}"))?;
+    }
     Ok(())
 }
 

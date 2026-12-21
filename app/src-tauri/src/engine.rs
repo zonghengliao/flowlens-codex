@@ -175,6 +175,15 @@ impl Engine {
     // ---------- 查询 ----------
 
     pub fn bootstrap(&self) -> Value {
+        self.reclaim_orphans();
+        // 兜底：所属运行早已不在进行中、却还挂着 pending 的审批，一并标失效
+        {
+            let c = self.db.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE approvals SET status='expired', decided_by='system', decided_at=?, note='运行已结束，审批失效' WHERE status='pending' AND run_id NOT IN (SELECT id FROM task_runs WHERE status IN ('starting','running','waiting_approval','verifying'))",
+                params![now()],
+            );
+        }
         let c = self.db.lock().unwrap();
         let counts: Value = [
             "todo",
@@ -433,7 +442,104 @@ impl Engine {
         Ok(json!({"id": id}))
     }
 
-    /// 派发前置条件检查；返回 (task, project, role) 的必要字段
+    /// 运行已结束，但审批还挂在 pending 的标为 expired：否则待审批列表里会留下永远点不动的僵尸审批。
+    fn expire_pending_approvals(c: &Connection, run_id: &str) {
+        let _ = c.execute(
+            "UPDATE approvals SET status='expired', decided_by='system', decided_at=?, note='运行已结束，审批失效' WHERE run_id=? AND status='pending'",
+            params![now(), run_id],
+        );
+    }
+
+    /// 回收孤儿运行：本进程里没有该 run 的会话，且记录的引擎进程号为空或已退出
+    /// （独立 CLI 派发后进程退出、GUI 被杀、机器重启等）。不回收的话这条记录会永久占住 WIP 槽位，
+    /// 任务永远停在 running，谁也派不出去。
+    pub fn reclaim_orphans(&self) -> u32 {
+        let rows: Vec<(String, String, Option<i64>, Option<i64>)> = {
+            let c = self.db.lock().unwrap();
+            let mut st = match c.prepare(
+                "SELECT id,task_id,pid,owner_pid FROM task_runs WHERE status IN ('starting','running','waiting_approval','verifying')",
+            ) {
+                Ok(s) => s,
+                Err(_) => return 0,
+            };
+            let it = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3).unwrap_or(None),
+                ))
+            });
+            match it {
+                Ok(i) => i.flatten().collect(),
+                Err(_) => return 0,
+            }
+        };
+        let me = std::process::id() as i64;
+        let mut n = 0u32;
+        for (run_id, task_id, pid, owner_pid) in rows {
+            match owner_pid {
+                Some(o) if o == me => continue, // 本进程派发的，线程还活着（或刚起，别抢）
+                Some(o) if Self::pid_alive(o) => continue, // 别的活进程（例如 GUI 实例）在跑
+                _ => {}
+            }
+            if self.sessions.lock().unwrap().contains_key(&run_id) {
+                continue;
+            }
+            if pid.map(Self::pid_alive).unwrap_or(false) {
+                continue; // 旧数据没记 owner_pid：引擎子进程还活着就当它在跑
+            }
+            let c = self.db.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE task_runs SET status='failed', ended_at=?, exit_reason=? WHERE id=?",
+                params![now(), "孤儿运行：所属进程已退出，已回收", run_id],
+            );
+            Self::expire_pending_approvals(&c, &run_id);
+            let _ = c.execute(
+                "UPDATE tasks SET status='blocked', blocker_reason=?, updated_at=? WHERE id=? AND status='running'",
+                params!["上次运行中断（所属进程已退出），已自动回收，可直接重新派发", now(), task_id],
+            );
+            db::event(
+                &c,
+                Some(task_id.as_str()),
+                Some(run_id.as_str()),
+                "run_reclaimed",
+                "system",
+                json!({"reason": "owner process gone"}),
+            );
+            db::audit(
+                &c,
+                "system",
+                "reclaim_orphan_run",
+                &run_id,
+                json!({"task_id": task_id}),
+            );
+            n += 1;
+        }
+        n
+    }
+
+    fn pid_alive(pid: i64) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            std::process::Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
     fn preflight(&self, c: &Connection, task_id: &str) -> Result<Value, String> {
         let t = c
             .query_row(
@@ -517,9 +623,20 @@ impl Engine {
                 .join("worktrees")
                 .join(short(task["project_id"].as_str().unwrap_or("p")))
                 .join(short(task_id));
+            // 分支名带任务号后 8 位：中文标题 slug 化后都是 task，不带任务号会跨任务撞名
+            let tid = task_id.trim_start_matches("tsk_");
+            let tail: String = tid
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             let branch = format!(
-                "codex/{}-a{}",
+                "codex/{}-{}-a{}",
                 slugify(task["title"].as_str().unwrap_or("task")),
+                tail,
                 attempt
             );
             // worktree：已存在则复用（同一任务重派），否则新建
@@ -543,6 +660,33 @@ impl Engine {
                     }
                     Err(e) => return Err(format!("创建 worktree 失败: {e}")),
                 }
+            } else {
+                // 复用已有 worktree：它还检出着上一次尝试的分支（比如 a1），
+                // 不能只把新分支名写进运行记录——那会出现「记录写 a2、提交实际在 a1」，
+                // 验收合并 a2 时报 not something we can merge。这里在同一个 worktree 里
+                // 切出本次尝试的分支（继承上次的提交），保证记录与实际一致。
+                let cur = std::process::Command::new("git")
+                    .args([
+                        "-C",
+                        &wt.to_string_lossy(),
+                        "rev-parse",
+                        "--abbrev-ref",
+                        "HEAD",
+                    ])
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                if cur != branch {
+                    let co = std::process::Command::new("git")
+                        .args(["-C", &wt.to_string_lossy(), "checkout", "-b", &branch])
+                        .output();
+                    if !co.map(|o| o.status.success()).unwrap_or(false) {
+                        let _ = std::process::Command::new("git")
+                            .args(["-C", &wt.to_string_lossy(), "checkout", &branch])
+                            .output();
+                    }
+                }
             }
             // 上下文包
             let (pack_id, prompt, dev) = self.build_context(&c, &pre, attempt, &branch)?;
@@ -555,8 +699,8 @@ impl Engine {
                 json!({"attempt": attempt, "branch": branch, "worktree": wt.to_string_lossy(), "role": role["name"]}),
             );
             c.execute(
-                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,context_pack_id,provider) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                params![run_id, task_id, attempt, "app-server", wt.to_string_lossy().to_string(), branch, "starting", now(), pack_id, "codex"],
+                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,context_pack_id,provider,owner_pid) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                params![run_id, task_id, attempt, "app-server", wt.to_string_lossy().to_string(), branch, "starting", now(), pack_id, "codex", std::process::id() as i64],
             ).map_err(|e| format!("写入 run 失败: {e}"))?;
             c.execute("UPDATE tasks SET status='running', started_at=?, updated_at=?, blocker_reason=NULL WHERE id=?", params![now(), now(), task_id]).ok();
             (pre, attempt, run_id, wt, branch, prompt, dev, pack_id)
@@ -852,6 +996,53 @@ impl Engine {
         Ok((pack_id, prompt, dev))
     }
 
+    /// 把 worktree 里的改动全部提交到当前分支；没有改动返回 Ok(false)
+    fn commit_worktree(wt: &Path, msg: &str) -> Result<bool, String> {
+        let dirty = git_out(wt, &["status", "--porcelain"])
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !dirty {
+            return Ok(false);
+        }
+        let add = std::process::Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .args(["add", "-A"])
+            .output()
+            .map_err(|e| format!("调用 git add 失败: {e}"))?;
+        if !add.status.success() {
+            return Err(format!(
+                "git add 失败: {}",
+                String::from_utf8_lossy(&add.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            ));
+        }
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=FlowLens Codex",
+                "-c",
+                "user.email=flowlens@localhost",
+                "-C",
+            ])
+            .arg(wt)
+            .args(["commit", "-m", msg])
+            .output()
+            .map_err(|e| format!("调用 git commit 失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git commit 失败: {}",
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            ));
+        }
+        Ok(true)
+    }
+
     fn write_handoff(
         &self,
         task_id: &str,
@@ -865,6 +1056,9 @@ impl Engine {
             .map(|s| {
                 s.lines()
                     .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    // 去掉 git status 的状态码（如 "?? hi.txt" → "hi.txt"），交接包里只留文件名
+                    .map(|l| l.get(3..).unwrap_or(&l).trim().to_string())
                     .filter(|l| !l.is_empty())
                     .collect::<Vec<_>>()
             })
@@ -949,8 +1143,36 @@ impl Engine {
             );
         }
         self.write_handoff(task_id, run_id, final_text, wt, verify_result.clone());
+        // 把 worktree 里的改动提交到任务分支：不提交的话改动只是工作区里的未提交文件，
+        // 验收合并分支会合个空，worktree 一清就全丢了。
+        let title = pre["task"]["title"].as_str().unwrap_or("");
+        let commit_msg = format!("任务 {task_id}：{title}");
+        let commit_res = Self::commit_worktree(wt, &commit_msg);
+        if let Err(e) = &commit_res {
+            if let Ok(c) = self.db.lock() {
+                db::event(
+                    &c,
+                    Some(task_id),
+                    Some(run_id),
+                    "commit_failed",
+                    "system",
+                    json!({"error": e}),
+                );
+            }
+        }
         let ok = verify_result["ok"].as_bool().unwrap_or(false);
-        if ok {
+        if let Err(e) = &commit_res {
+            self.finish_run(
+                task_id,
+                run_id,
+                Some(&json!({"verify": verify_result, "branch": branch, "error": e}).to_string()),
+                "failed",
+                Some("提交改动失败"),
+                pre,
+                wt,
+                false,
+            );
+        } else if ok {
             self.finish_run(
                 task_id,
                 run_id,
@@ -1005,6 +1227,7 @@ impl Engine {
                 "UPDATE task_runs SET status=?, ended_at=?, exit_reason=? WHERE id=?",
                 params![run_status, now(), reason, run_id],
             );
+            Self::expire_pending_approvals(&c, run_id);
             let (st, blk) = if to_review {
                 ("review", None)
             } else {
@@ -1083,16 +1306,50 @@ impl Engine {
     // ---------- 人工操作 ----------
 
     pub fn interrupt(&self, run_id: &str) -> Result<(), String> {
-        let s = self
-            .sessions
+        let sess = self.sessions.lock().unwrap().get(run_id).cloned();
+        if let Some(s) = sess {
+            s.interrupt()?;
+            if let Ok(c) = self.db.lock() {
+                db::audit(&c, "human", "interrupt_run", run_id, json!({}));
+            }
+            return Ok(());
+        }
+        // 跨进程中断（比如界面在跑、命令行来中断，或反过来源码）：本进程没有会话，
+        // 直接给该运行的引擎子进程发 SIGTERM，由拥有它的进程把这次运行收尾。
+        let pid: Option<i64> = self
+            .db
             .lock()
-            .unwrap()
-            .get(run_id)
-            .cloned()
-            .ok_or("找不到运行中的会话（可能已结束）")?;
-        s.interrupt()?;
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT pid FROM task_runs WHERE id=? AND status IN ('starting','running','waiting_approval','verifying')",
+                    params![run_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+            });
+        let pid = pid.ok_or("找不到运行中的会话（可能已结束）")?;
+        if !Self::pid_alive(pid) {
+            return Err("找不到运行中的会话（可能已结束）".into());
+        }
+        let ok = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return Err(format!("给引擎进程 {pid} 发送中断信号失败"));
+        }
         if let Ok(c) = self.db.lock() {
-            db::audit(&c, "human", "interrupt_run", run_id, json!({}));
+            db::audit(
+                &c,
+                "human",
+                "interrupt_run",
+                run_id,
+                json!({"pid": pid, "via": "signal"}),
+            );
         }
         Ok(())
     }
@@ -1116,8 +1373,57 @@ impl Engine {
             .unwrap()
             .get(&run_id)
             .cloned()
-            .ok_or("对应运行已结束，审批失效")?;
+            .ok_or("该运行不在当前进程里执行（由界面或另一个命令行派发），无法转发审批；请在发起它的窗口里审批，或在命令行用 run-auto 自动审批")?;
         s.respond_approval(approval_id, decision)
+    }
+
+    /// 找到该任务最近一次成功运行的分支与 worktree（用于验收通过后合并分支）；
+    /// 返回 (仓库路径, 默认分支, worktree 路径, 分支名)
+    fn run_branch_for_merge(
+        &self,
+        c: &Connection,
+        task_id: &str,
+    ) -> Option<(String, String, String, String)> {
+        let (repo, def): (String, String) = c
+            .query_row(
+                "SELECT p.repo_path, p.default_branch FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=? AND t.deleted_at IS NULL",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let (wt, branch): (String, String) = c
+            .query_row(
+                "SELECT COALESCE(worktree,''), branch FROM task_runs WHERE task_id=? AND status='succeeded' AND branch IS NOT NULL AND branch != '' ORDER BY attempt DESC LIMIT 1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let def = if def.trim().is_empty() {
+            "main".to_string()
+        } else {
+            def
+        };
+        // 记录里的分支名可能和 worktree 实际检出的分支不一致（旧版本重派时出现过）：
+        // 分支不存在就退回读 worktree 当前分支，避免验收时合并一个不存在的分支名。
+        let mut branch = branch;
+        let exists = std::process::Command::new("git")
+            .args(["-C", &repo, "rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{branch}"))
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !exists && !wt.is_empty() {
+            if let Some(b) = git_out(
+                std::path::Path::new(&wt),
+                &["rev-parse", "--abbrev-ref", "HEAD"],
+            ) {
+                let b = b.trim().to_string();
+                if !b.is_empty() && b != "HEAD" {
+                    branch = b;
+                }
+            }
+        }
+        Some((repo, def, wt, branch))
     }
 
     pub fn review_task(&self, task_id: &str, pass: bool, note: &str) -> Result<(), String> {
@@ -1133,6 +1439,71 @@ impl Engine {
             return Err(format!("当前状态为 {status}，只有 review 状态可验收"));
         }
         if pass {
+            // 验收通过时把任务分支合回项目默认分支：否则成果只留在 codex/xxx 分支上，
+            // 用户以为做完了、主仓库里却什么都没变。
+            if let Some((repo, cur_branch, wt, branch)) = self.run_branch_for_merge(&c, task_id) {
+                let cur = git_out(
+                    std::path::Path::new(&repo),
+                    &["rev-parse", "--abbrev-ref", "HEAD"],
+                )
+                .unwrap_or_default();
+                if cur != cur_branch {
+                    return Err(format!(
+                        "项目仓库当前分支是 {cur}，不是默认分支 {cur_branch}；请切回 {cur_branch} 后再验收，任务保持 review"
+                    ));
+                }
+                let out = std::process::Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=FlowLens Codex",
+                        "-c",
+                        "user.email=flowlens@localhost",
+                        "-C",
+                        &repo,
+                        "merge",
+                        "--no-ff",
+                        "-m",
+                        &format!("验收通过：合并任务 {task_id}（{branch}）"),
+                        &branch,
+                    ])
+                    .output()
+                    .map_err(|e| format!("调用 git merge 失败: {e}"))?;
+                if !out.status.success() {
+                    let _ = std::process::Command::new("git")
+                        .args(["-C", &repo, "merge", "--abort"])
+                        .output();
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "自动合并分支 {branch} 失败（可能冲突），已回滚合并，任务保持 review：{}",
+                        err.lines().next().unwrap_or("未知错误")
+                    ));
+                }
+                // 合并成功后清理 worktree 和已合并的分支，不留残留；
+                // 同任务历史尝试留下的分支也一起删（它们已随合并进入默认分支）
+                if !wt.is_empty() {
+                    let _ = std::process::Command::new("git")
+                        .args(["-C", &repo, "worktree", "remove", "--force", &wt])
+                        .output();
+                }
+                let mut brs: Vec<String> = Vec::new();
+                if let Ok(mut st) = c.prepare(
+                    "SELECT DISTINCT branch FROM task_runs WHERE task_id=? AND branch IS NOT NULL AND branch != ''",
+                ) {
+                    if let Ok(it) = st.query_map(params![task_id], |r| r.get::<_, String>(0)) {
+                        for b in it.flatten() {
+                            brs.push(b);
+                        }
+                    }
+                }
+                if !brs.iter().any(|b| b == &branch) {
+                    brs.push(branch.clone());
+                }
+                for b in brs {
+                    let _ = std::process::Command::new("git")
+                        .args(["-C", &repo, "branch", "-d", &b])
+                        .output();
+                }
+            }
             c.execute("UPDATE tasks SET status='done', done_at=?, updated_at=?, blocker_reason=NULL WHERE id=?", params![now(), now(), task_id]).map_err(|e| e.to_string())?;
             db::event(
                 &c,

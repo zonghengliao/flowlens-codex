@@ -81,9 +81,30 @@ fn main() {
         }
         "task-list" => Ok(eng.tasks(&arg(&args, "--project").unwrap_or_default())),
         "task" => eng.task_detail(&arg(&args, "--id").unwrap_or_default()),
-        "dispatch" => eng
-            .dispatch(&arg(&args, "--id").unwrap_or_default())
-            .map(|id| json!({"run_id": id})),
+        "dispatch" => {
+            // 独立进程一退出，派发起的会话线程就跟着没了，任务会永远卡在 running。
+            // 所以 CLI 的 dispatch 与 run 同义：派发并等到任务离开 running 再返回。
+            let id = arg(&args, "--id").unwrap_or_default();
+            let timeout = arg(&args, "--timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(900);
+            eng.dispatch(&id).and_then(|run_id| {
+                let start = std::time::Instant::now();
+                loop {
+                    let st = eng.task_detail(&id).map(|d| d["task"]["status"].as_str().unwrap_or("").to_string());
+                    match st {
+                        Ok(s) if s != "running" => return Ok(json!({"run_id": run_id, "status": s, "waited_s": start.elapsed().as_secs()})),
+                        Ok(_) => {
+                            if start.elapsed() > Duration::from_secs(timeout) {
+                                return Err(format!("等待任务 {id} 超时（{timeout}s）"));
+                            }
+                            std::thread::sleep(Duration::from_millis(700));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            })
+        }
         "run" => {
             // 单进程内派发 + 等待（dispatch 的会话线程依赖本进程存活）
             let id = arg(&args, "--id").unwrap_or_default();

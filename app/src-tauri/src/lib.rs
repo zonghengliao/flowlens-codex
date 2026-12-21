@@ -229,6 +229,76 @@ mod tests {
     }
 
     #[test]
+    fn orphan_runs_are_reclaimed() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO projects(id,name,repo_path,created_at) VALUES('p1','t','/tmp',1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO tasks(id,project_id,title,status,created_at) VALUES('t1','p1','孤儿任务','running',1)",
+                [],
+            )
+            .unwrap();
+            // 别的进程（已死）派发的运行 → 应被回收
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,attempt,status,started_at,owner_pid) VALUES('r1','t1',1,'starting',1,?1)",
+                rusqlite::params![9999999i64],
+            )
+            .unwrap();
+            // 本进程派发的运行 → 不能动
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,attempt,status,started_at,owner_pid) VALUES('r2','t1',2,'running',1,?1)",
+                rusqlite::params![std::process::id() as i64],
+            )
+            .unwrap();
+        }
+        assert_eq!(eng.reclaim_orphans(), 1);
+        let d = eng.task_detail("t1").unwrap();
+        assert_eq!(d["task"]["status"], "blocked");
+        let runs = d["runs"].as_array().unwrap();
+        assert!(runs
+            .iter()
+            .any(|r| r["id"] == "r1" && r["status"] == "failed"));
+        assert!(runs
+            .iter()
+            .any(|r| r["id"] == "r2" && r["status"] == "running"));
+        // 被回收运行的挂起审批应自动失效，活运行的审批保持 pending
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO approvals(id,task_id,run_id,rpc_id,kind,request_json,risk,status,created_at) VALUES('ap1','t1','r1',1,'command','{}','high','pending',1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO approvals(id,task_id,run_id,rpc_id,kind,request_json,risk,status,created_at) VALUES('ap2','t1','r2',2,'command','{}','high','pending',1)",
+                [],
+            )
+            .unwrap();
+        }
+        eng.bootstrap();
+        let ap = eng.approvals(false);
+        let st = |id: &str| -> String {
+            ap.as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == id)
+                .map(|a| a["status"].as_str().unwrap_or("").to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(st("ap1"), "expired");
+        assert_eq!(st("ap2"), "pending");
+        // 第二次调用不应重复回收
+        assert_eq!(eng.reclaim_orphans(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn task_requires_title_and_project() {
         let _g = serial();
         let (eng, dir) = mem_engine();
