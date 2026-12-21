@@ -533,7 +533,21 @@ impl Engine {
                 .map(|s| s.success())
                 .unwrap_or(false)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // Windows 没有 kill -0：用 tasklist 按 PID 过滤，第二列（PID）等于目标即存活
+            let want = pid.to_string();
+            std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {want}"), "/NH", "/FO", "CSV"])
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+                        l.split("\",\"").nth(1).map(|f| f.trim_matches('"')) == Some(want.as_str())
+                    })
+                })
+                .unwrap_or(false)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = pid;
             true
@@ -1333,12 +1347,30 @@ impl Engine {
         if !Self::pid_alive(pid) {
             return Err("找不到运行中的会话（可能已结束）".into());
         }
-        let ok = std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        // Unix 发 SIGTERM；Windows 用 taskkill 结束引擎子进程（同样由拥有它的进程收尾）
+        let ok = {
+            #[cfg(unix)]
+            {
+                std::process::Command::new("kill")
+                    .arg("-TERM")
+                    .arg(pid.to_string())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+            #[cfg(windows)]
+            {
+                std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
         if !ok {
             return Err(format!("给引擎进程 {pid} 发送中断信号失败"));
         }
