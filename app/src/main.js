@@ -159,7 +159,7 @@ function renderChrome() {
     setHtml(ps, `<div class="proj-pill"><span class="dot bad"></span><span>尚未登记项目</span><button class="add-proj" data-act="new-project" title="新建项目">${IC.plus}</button></div>`);
   } else {
     const opts = S.projects.map((x) => `<option value="${esc(x.id)}" ${x.id === S.projectId ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
-    setHtml(ps, `<div class="proj-pill" title="${esc(p ? p.repo_path : '')}"><span class="dot ${p && p.repo_ok ? '' : 'bad'}"></span><select id="projSelect">${opts}</select><span class="path">${esc(p ? p.repo_path : '')}</span><button class="add-proj" data-act="new-project" title="新建项目">${IC.plus}</button></div>`);
+    setHtml(ps, `<div class="proj-pill" title="${esc(p ? p.repo_path : '')}"><span class="dot ${p && p.repo_ok ? '' : 'bad'}"></span><select id="projSelect">${opts}</select><span class="path">${esc(p ? shortPath(p.repo_path) : '')}</span><button class="add-proj" data-act="new-project" title="新建项目">${IC.plus}</button></div>`);
   }
   const dark = getTheme() === 'dark';
   setHtml('topRight', `
@@ -253,6 +253,15 @@ function doneRatio(tasks) {
   return { total, done, pct: total ? Math.round((done / total) * 100) : 0 };
 }
 
+// 长路径只留尾部两段，避免在窄卡片里被截成“…l..”
+function shortPath(p) {
+  const s = String(p || '');
+  if (!s) return '';
+  const parts = s.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length <= 2) return s;
+  return '…/' + parts.slice(-2).join('/');
+}
+
 const DONUT_GROUPS = [
   { k: 'running', label: '运行中' },
   { k: 'review', label: '待验收' },
@@ -313,7 +322,7 @@ function weekBarsHtml(acts) {
   }).join('');
   return `<div class="glass week-card">
     <div class="card-head"><div class="card-title"><span class="dot"></span>近 7 天活动</div><span class="chip">${total} 条</span></div>
-    <div class="wbars">${bars}</div>
+    <div class="wbars">${total ? bars : '<div class="page-sub" style="margin:auto 0">最近 7 天没有活动记录</div>'}</div>
     <div class="week-foot"><span>每天的事件条数</span><span>总计 <b>${total}</b></span></div>
   </div>`;
 }
@@ -362,10 +371,11 @@ function renderOverview() {
       </div>
     </div>
     <div class="hero-proj">
-      <div class="hp-top"><span class="chip cyan">当前项目</span><span class="hp-path">${esc(p?.repo_path || '')}</span></div>
+      <div class="hp-top"><span class="chip cyan">当前项目</span></div>
       <div class="hp-name">${esc(p?.name || '—')}</div>
+      <div class="hp-path" title="${esc(p?.repo_path || '')}">${esc(shortPath(p?.repo_path || ''))}</div>
       <div class="pbar"><i style="width:${dr.pct}%"></i></div>
-      <div class="hp-foot"><span>已完成 <b>${dr.done}</b> / ${dr.total}</span><b>${dr.pct}%</b></div>
+      <div class="hp-foot">${dr.total ? `<span>已完成 <b>${dr.done}</b> / ${dr.total}</span><b>${dr.pct}%</b>` : '<span>还没有任务</span><b>去看板建第一张</b>'}</div>
     </div>
   </div>`;
 
@@ -373,9 +383,9 @@ function renderOverview() {
   <div class="glass donut-card">
     <div class="card-head"><div class="card-title"><span class="dot"></span>任务分布</div><span class="chip">共 ${donutTotal} 个</span></div>
     <div class="donut-wrap">
-      <div class="donut-svg">${donutSvg(groups, donutTotal)}<div class="donut-center"><b>${donutTotal}</b><span>任务</span></div></div>
+      <div class="donut-svg">${donutSvg(groups, donutTotal)}<div class="donut-center"><b>${donutTotal}</b><span>${donutTotal ? '任务' : '暂无任务'}</span></div></div>
       <div class="dlegend">
-        ${groups.map((g) => `<div class="dl ${g.n ? '' : 'zero'}"><i class="k-${g.k}"></i><span>${g.label}</span><b>${g.n}</b></div>`).join('')}
+        ${donutTotal ? groups.map((g) => `<div class="dl ${g.n ? '' : 'zero'}"><i class="k-${g.k}"></i><span>${g.label}</span><b>${g.n}</b></div>`).join('') : '<div class="dl zero"><span>看板里还没有任务，建一张就能看到分布</span></div>'}
       </div>
     </div>
   </div>`;
