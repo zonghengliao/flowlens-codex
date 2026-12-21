@@ -554,12 +554,14 @@ function taskCard(t) {
       <span class="chip">${roleIcon} ${esc(t.role_name || '开发')}</span>
       ${t.status === 'ready' ? '<span class="chip cyan">就绪</span>' : ''}
       ${t.status === 'blocked' ? '<span class="chip red">阻塞</span>' : ''}
+      ${t.status === 'cancelled' ? '<span class="chip">已取消</span>' : ''}
       ${childInfo}
       ${t.acceptance?.length ? `<span class="chip">${t.acceptance.length} 条验收</span>` : ''}
     </div>
     ${t.status === 'blocked' ? `<div class="tblock" title="${esc(t.blocker_reason || '')}">${esc(String(t.blocker_reason || '已阻塞，可直接重新派发').slice(0, 90))}</div>` : ''}
     <div class="tfoot"><span>${esc(relTimeStable(t.last_run_started || t.created_at))}</span>${tokens}</div>
     ${t.status === 'blocked' ? `<button class="btn primary sm card-retry" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>` : ''}
+    ${t.status === 'cancelled' ? `<button class="btn ghost sm card-retry" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>` : ''}
   </div>`;
 }
 
@@ -572,7 +574,7 @@ function renderBoard() {
   const sorted = sortTasksByTree(S.tasks);
   const cols = groupBoard(sorted);
   const defs = [
-    ['todo', '待办 / 就绪'], ['running', '运行中'], ['review', '待验收'], ['done', '已完成'], ['blocked', '阻塞'],
+    ['todo', '待办 / 就绪'], ['running', '运行中'], ['review', '待验收'], ['done', '已完成'], ['blocked', '阻塞'], ['cancelled', '已取消'],
   ];
   const html = defs.map(([k, label]) => {
     const items = cols[k] || [];
@@ -715,7 +717,7 @@ function renderMemory() {
 
   return `<div class="page">
     <div class="page-head"><div><h1 class="page-title">记忆<span class="grad">库</span></h1><div class="page-sub">先进候选，人工审校后生效；生效记忆会在派发任务时装入上下文包</div></div>
-    <div class="head-actions"><button class="btn primary" data-act="new-memory">${IC.plus} 新记忆</button></div></div>
+    <div class="head-actions"><button class="btn ghost" data-act="import-memory-md">${IC.file || IC.plus} 导入 Markdown</button><button class="btn primary" data-act="new-memory">${IC.plus} 新记忆</button></div></div>
     <div class="filter-row">${filters.map(([k, l]) => `<button class="fchip ${S.memFilter === k ? 'on' : ''}" data-act="mem-filter" data-f="${k}">${l}</button>`).join('')}</div>
     <div class="cards">${cards}</div>
   </div>`;
@@ -793,6 +795,7 @@ function renderDrawer() {
   let acts = '';
   if (st === 'todo' || st === 'ready') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 派发</button>`;
   if (st === 'blocked') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
+  if (st === 'cancelled') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
   if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
@@ -943,6 +946,15 @@ function openMemoryModal(prefill = {}) {
   </form>`);
 }
 
+function openImportMdModal() {
+  openModal(`<form class="modal" data-form="import-md">
+    <h3>导入 Markdown 记忆</h3><div class="msub">把已有的记忆/规约 md 文件导入成「生效中」的全局记忆：每个标题（#/##/###）切成一条，正文太短或已经存在的会跳过。</div>
+    <div class="field"><label>文件或目录路径</label><input class="inp mono" name="path" required placeholder="例如 ~/.codex/AGENTS.md" /></div>
+    <div class="msub">可填单个 .md 文件，也可填一个目录（读目录下所有 .md，不递归）。</div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">导入</button></div>
+  </form>`);
+}
+
 function openRejectModal(taskId) {
   openModal(`<form class="modal" data-form="reject">
     <h3>打回任务</h3><div class="msub">说明哪里不合格，任务会进入阻塞队列，可以重新派发继续修。</div>
@@ -982,6 +994,14 @@ async function submitForm(form) {
     closeModal(); toast('已存入候选记忆', 'ok');
     S.memFilter = 'candidate';
     await tick();
+  } else if (f === 'import-md') {
+    try {
+      const r = await inv('import_memories_md', { path: g('path') });
+      closeModal();
+      S.memFilter = 'active';
+      toast(`已导入 ${r.created || 0} 条，跳过重复/过短 ${r.skipped || 0} 条`, 'ok');
+      await tick();
+    } catch (e) { toast(String(e && e.message ? e.message : e), 'err'); }
   } else if (f === 'reject') {
     await inv('review_task', { task_id: g('task_id'), pass: false, note: g('note') });
     closeModal(); toast('已打回', 'ok');
@@ -1087,6 +1107,8 @@ async function act(name, el, ev) {
     }
     case 'new-task': openTaskModal(); break;
     case 'new-memory': openMemoryModal(); break;
+    case 'import-memory-md': openImportMdModal(); break;
+    case 'goto-memories': S.page = 'memories'; S.memFilter = 'active'; await tick(); break;
     case 'close-modal': closeModal(); break;
     case 'confirm-yes': { const r = _confirmResolve; _confirmResolve = null; S.modal = null; const w = document.getElementById('modalWrap'); w.className = ''; w.innerHTML = ''; if (r) r(true); break; }
     case 'confirm-no': closeModal(); break;
@@ -1221,6 +1243,13 @@ function proposalsHtml(msg) {
   return `<div class="proposals"><div class="prop-head">任务提案 · ${tasks.length}</div>${cards}</div>`;
 }
 
+function memoriesSavedHtml(msg) {
+  const list = msg.meta && Array.isArray(msg.meta.saved_memories) ? msg.meta.saved_memories : [];
+  if (!list.length) return '';
+  const names = list.map((x) => `「${esc(x.title)}」`).join(' ');
+  return `<div class="mem-saved"><span class="chip cyan">${IC.check} 已记住 ${list.length} 条</span><span class="ms-t">${names}</span><button class="btn xs ghost" data-act="goto-memories">去记忆库看</button></div>`;
+}
+
 function chatMsgsHtml() {
   const msgs = S.chat.msgs || [];
   if (!msgs.length) return `<div class="chat-empty"><div class="ce-t">先用对话把需求聊清楚</div><div>说背景、要改什么、怎么算做完。<br>助手会整理成任务提案，你点「创建任务」才写入看板。</div></div>`;
@@ -1228,7 +1257,7 @@ function chatMsgsHtml() {
     const isErr = m.meta && m.meta.error;
     return `<div class="msg ${esc(m.role)} ${isErr ? 'err' : ''}">
       <div class="bubble">${esc(m.content)}</div>
-      ${m.role === 'assistant' ? proposalsHtml(m) : ''}
+      ${m.role === 'assistant' ? proposalsHtml(m) + memoriesSavedHtml(m) : ''}
       <div class="mm">${esc(clockTime(m.created_at))}</div>
     </div>`;
   }).join('');
@@ -1302,6 +1331,10 @@ async function sendChat() {
     if (r && r.conversation_id) S.chat.convId = r.conversation_id;
     S.chat.convs = (await inv('list_conversations', { project_id: S.projectId || '' })) || [];
     await loadMsgs();
+    if (r && Array.isArray(r.memories) && r.memories.length) {
+      const names = r.memories.map((x) => `「${x.title || x.content || ''}」`).join(' ');
+      toast(`已写入记忆库：${names}`, 'ok');
+    }
   } catch (e) {
     S.chat.msgs = [...(S.chat.msgs || []).filter((m) => m.id !== '__tmp_u'), { id: '__tmp_e', role: 'assistant', content: `发送失败：${e && e.message ? e.message : String(e)}`, meta: { error: true }, created_at: Date.now() / 1000 }];
     toast(String(e && e.message ? e.message : e), 'err');

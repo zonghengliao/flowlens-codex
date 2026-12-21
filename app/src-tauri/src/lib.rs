@@ -218,6 +218,11 @@ fn os_notify(_title: &str, _body: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[tauri::command]
+fn import_memories_md(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.import_memories_md(&payload)
+}
+
 /// 把任意文本包成 AppleScript 字符串字面量（转义反斜杠、双引号，换行压成空格）
 fn applescript_str(s: &str) -> String {
     let flat: String = s
@@ -292,6 +297,7 @@ pub fn run() {
             list_approvals,
             list_memories,
             add_memory,
+            import_memories_md,
             set_memory_status,
             save_handoff_memory,
             list_runs,
@@ -598,6 +604,76 @@ mod tests {
             .is_err());
         assert!(!db::is_git_repo("/definitely/not/here"));
         let _ = Connection::open_in_memory().is_ok();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chat_memory_block_parsed_and_saved_as_active() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let raw = "好的，我记下了：我叫老登。\n\n```flc-memory\n{\"memories\":[{\"title\":\"助手名字\",\"content\":\"用户给助手的名字是「老登」，称呼助手时用这个名字。\",\"kind\":\"fact\",\"scope\":\"global\"},{\"title\":\"  \",\"content\":\"  \"}]}\n```";
+        let (clean, mems) = crate::engine::parse_memory_proposals(raw);
+        assert_eq!(clean, "好的，我记下了：我叫老登。");
+        assert_eq!(mems.len(), 1);
+        assert_eq!(
+            mems[0]["content"],
+            "用户给助手的名字是「老登」，称呼助手时用这个名字。"
+        );
+        assert_eq!(mems[0]["scope"], "global");
+        // 写库：生效中 → memories(status=active) 能查到
+        let id = eng
+            .add_memory(&serde_json::json!({
+                "scope": "global", "scope_id": "", "kind": "fact",
+                "title": mems[0]["title"], "content": mems[0]["content"], "status": "active",
+                "evidence": ["chat:conv1"]
+            }))
+            .unwrap();
+        let list = eng.memories(None, Some("active"));
+        assert!(list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == id["id"] && m["title"] == "助手名字"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_memories_md_splits_sections_and_skips_duplicates() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let md_dir = dir.join("md");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        std::fs::write(
+            md_dir.join("MEMORY.md"),
+            "# 总览\n\n## 一、安全红线\n\n- 只允许访问 ~/.hermes 和 /opt\n- 越界先要授权\n\n## 二、偏好\n\n- 老大说拉倒就立即执行，不要追问\n\n## 空段\n\n短\n",
+        )
+        .unwrap();
+        let r = eng
+            .import_memories_md(&serde_json::json!({"path": md_dir.to_string_lossy()}))
+            .unwrap();
+        assert_eq!(r["created"], 2, "应导入 2 段（空段/短段丢弃）：{r}");
+        assert_eq!(r["files"], 1);
+        // 重复导入全部跳过
+        let r2 = eng
+            .import_memories_md(&serde_json::json!({"path": md_dir.to_string_lossy()}))
+            .unwrap();
+        assert_eq!(r2["created"], 0);
+        assert_eq!(r2["skipped"], 2);
+        let list = eng.memories(None, Some("active"));
+        let items = list.as_array().unwrap();
+        assert!(items.iter().any(|m| m["title"] == "一、安全红线"
+            && m["content"].as_str().unwrap().contains("越界先要授权")));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|m| m["title"] == "一、安全红线")
+                .count(),
+            1
+        );
+        // 文件不存在要报错，而不是静默 0
+        assert!(eng
+            .import_memories_md(&serde_json::json!({"path": dir.join("nope.md").to_string_lossy()}))
+            .is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

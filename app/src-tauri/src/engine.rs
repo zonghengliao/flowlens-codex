@@ -169,6 +169,17 @@ fn slugify(s: &str) -> String {
     }
 }
 
+fn expand_tilde(p: &str) -> PathBuf {
+    if p == "~" || p.starts_with("~/") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        let rest = p.trim_start_matches('~').trim_start_matches('/');
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(p)
+}
+
 fn trim_text(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -800,9 +811,10 @@ impl Engine {
             )
             .map_err(|_| "任务不存在".to_string())?;
         let status = t["status"].as_str().unwrap_or("");
-        if !["todo", "ready", "blocked"].contains(&status) {
+        // 已取消的任务允许重新派发（等同阻塞后的续跑）；已完成/运行中/待验收不允许
+        if !["todo", "ready", "blocked", "cancelled"].contains(&status) {
             return Err(format!(
-                "当前状态为 {status}，只有 todo / ready / blocked 状态可派发"
+                "当前状态为 {status}，只有 todo / ready / blocked / cancelled 状态可派发"
             ));
         }
         let active: i64 = c.query_row("SELECT COUNT(*) FROM task_runs WHERE status IN ('starting','running','waiting_approval','verifying')", [], |r| r.get(0)).unwrap_or(0);
@@ -1962,6 +1974,136 @@ impl Engine {
         json!(out)
     }
 
+    /// 把已有的 Markdown 记忆/规约文件导入记忆库：每个标题一段 → 一条生效记忆；重复的跳过
+    /// path 可以是单个 .md，也可以是一个目录（读目录下所有 .md，不递归）
+    pub fn import_memories_md(&self, p: &Value) -> Result<Value, String> {
+        let raw = p
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            return Err("请填写 Markdown 文件或目录的路径".into());
+        }
+        let path = expand_tilde(&raw);
+        if !path.exists() {
+            return Err(format!("路径不存在：{}", path.display()));
+        }
+        let mut files: Vec<PathBuf> = vec![];
+        if path.is_dir() {
+            let mut list: Vec<PathBuf> = std::fs::read_dir(&path)
+                .map_err(|e| format!("读目录失败: {e}"))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| {
+                    f.is_file()
+                        && f.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("md"))
+                            .unwrap_or(false)
+                        && !f
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with('.') || n.contains(".bak"))
+                            .unwrap_or(true)
+                })
+                .collect();
+            list.sort();
+            files = list;
+        } else {
+            files.push(path);
+        }
+        if files.is_empty() {
+            return Err("这个目录里没有 .md 文件".into());
+        }
+        let mut created = 0i64;
+        let mut skipped = 0i64;
+        let mut files_read = 0i64;
+        let mut titles: Vec<String> = vec![];
+        let mut scope = p
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or("global")
+            .to_string();
+        if scope != "project" {
+            scope = "global".into();
+        }
+        let scope_id = p
+            .get("scope_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        for f in &files {
+            let Ok(text) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            files_read += 1;
+            let fname = f
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("memory.md")
+                .to_string();
+            for (title, content) in split_md_sections(&text) {
+                let key = trim_text(&title, 60);
+                let dup: bool = {
+                    let c = self.db.lock().unwrap();
+                    c.query_row(
+                        "SELECT COUNT(*) FROM memories WHERE title=? AND content=?",
+                        params![title, content],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                        > 0
+                };
+                if dup {
+                    skipped += 1;
+                    continue;
+                }
+                let kind = {
+                    let probe = format!("{title} {content}");
+                    if probe.contains("坑") || probe.contains("踩坑") || probe.contains("事故")
+                    {
+                        "pitfall"
+                    } else if probe.contains("铁律")
+                        || probe.contains("约定")
+                        || probe.contains("规约")
+                        || probe.contains("规范")
+                        || probe.contains("口径")
+                    {
+                        "convention"
+                    } else if probe.contains("拍板")
+                        || probe.contains("决策")
+                        || probe.contains("决定")
+                    {
+                        "decision"
+                    } else if probe.contains("偏好") || probe.contains("口味") {
+                        "fact"
+                    } else {
+                        "fact"
+                    }
+                };
+                let id = new_id("mem");
+                let c = self.db.lock().unwrap();
+                c.execute(
+                    "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![id, scope, if scope == "global" { "" } else { scope_id.as_str() }, kind, key, title, content, "active", 0.8, json!([format!("md:{fname}")]).to_string(), now(), now()],
+                ).map_err(|e| format!("写入记忆失败: {e}"))?;
+                db::audit(
+                    &c,
+                    "human",
+                    "memory_import_md",
+                    &id,
+                    json!({"file": fname, "title": title}),
+                );
+                drop(c);
+                created += 1;
+                titles.push(title);
+            }
+        }
+        Ok(json!({"created": created, "skipped": skipped, "files": files_read, "titles": titles}))
+    }
+
     pub fn add_memory(&self, p: &Value) -> Result<Value, String> {
         let content = p
             .get("content")
@@ -2082,6 +2224,138 @@ impl Engine {
 
 /// 从模型回复里提取 ```flc-tasks 代码块：返回（去掉代码块后的正文, 任务提案列表）。
 /// 代码块不存在或 JSON 坏了都不报错——正文原样保留，提案为空，避免把用户的对话搞丢。
+/// 归一记忆类型（中文也认）
+pub fn normalize_mem_kind(k: &str) -> &'static str {
+    match k.trim() {
+        "pitfall" | "坑点" | "坑" => "pitfall",
+        "convention" | "规约" | "规范" | "约定" | "铁律" => "convention",
+        "decision" | "决策" | "拍板" => "decision",
+        "api" | "接口" => "api",
+        "lesson" | "教训" | "经验" => "lesson",
+        "fact" | "事实" | "preference" | "偏好" => "fact",
+        _ => "fact",
+    }
+}
+
+/// 解析对话回复里的 ```flc-memory 块 → (去掉块的正文, 记忆条目)
+pub fn parse_memory_proposals(text: &str) -> (String, Vec<Value>) {
+    const FENCE: &str = "```flc-memory";
+    let Some(start) = text.find(FENCE) else {
+        return (text.trim().to_string(), vec![]);
+    };
+    let after = start + FENCE.len();
+    let rest = &text[after..];
+    let Some(end_rel) = rest.find("```") else {
+        return (text.trim().to_string(), vec![]);
+    };
+    let json_str = rest[..end_rel].trim();
+    let end_abs = after + end_rel + 3;
+    let Ok(v) = serde_json::from_str::<Value>(json_str) else {
+        return (text.trim().to_string(), vec![]);
+    };
+    let mut out: Vec<Value> = vec![];
+    for m in v
+        .get("memories")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        let content = m
+            .get("content")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            continue;
+        }
+        let title = m
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title = if title.is_empty() {
+            trim_text(&content, 30)
+        } else {
+            title
+        };
+        let scope = if m.get("scope").and_then(|x| x.as_str()) == Some("global") {
+            "global"
+        } else {
+            "project"
+        };
+        out.push(json!({"title": title, "content": content, "kind": normalize_mem_kind(m.get("kind").and_then(|x| x.as_str()).unwrap_or("fact")), "scope": scope}));
+    }
+    let mut joined = String::new();
+    joined.push_str(text[..start].trim_end());
+    joined.push_str(text[end_abs..].trim_start());
+    (joined.trim().to_string(), out)
+}
+
+/// 把一份 Markdown 按标题切成 (标题, 正文) 段；正文太短的丢弃
+pub fn split_md_sections(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let mut title = String::new();
+    let mut body = String::new();
+    let flush = |title: &str, body: &str, out: &mut Vec<(String, String)>| {
+        let t = title.trim().trim_matches('*').trim().to_string();
+        let b = body.trim().to_string();
+        if !t.is_empty() && b.chars().count() >= 10 && !t.starts_with("目录") {
+            out.push((t, trim_text(&b, 4000)));
+        }
+    };
+    for line in text.lines() {
+        let l = line.trim_end();
+        let is_head = l.starts_with('#') && l.trim_start_matches('#').starts_with(' ');
+        if is_head {
+            flush(&title, &body, &mut out);
+            let hashes = l.len() - l.trim_start_matches('#').len();
+            if hashes <= 3 {
+                title = l.trim_start_matches('#').trim().to_string();
+                body.clear();
+            } else {
+                title.clear();
+                body.clear();
+            }
+        } else if !title.is_empty() {
+            body.push_str(l);
+            body.push('\n');
+        }
+    }
+    flush(&title, &body, &mut out);
+    // 没有标题的纯段落文件（如用 § 分段的 USER.md）：按 § 分段，每段一条，标题取段首
+    if out.is_empty() {
+        for chunk in text.split("\n§\n") {
+            let c = chunk.trim().trim_start_matches('§').trim();
+            if c.chars().count() < 10 {
+                continue;
+            }
+            let head: String = c
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches(['-', '*', '#', ' '])
+                .chars()
+                .take(28)
+                .collect();
+            let title = head
+                .trim_end_matches(['：', ':', '。', '，', ','])
+                .to_string();
+            out.push((
+                if title.is_empty() {
+                    trim_text(c, 24)
+                } else {
+                    title
+                },
+                trim_text(c, 4000),
+            ));
+        }
+    }
+    out
+}
+
 pub fn parse_task_proposals(text: &str) -> (String, Vec<Value>) {
     const FENCE: &str = "```flc-tasks";
     let Some(start) = text.find(FENCE) else {
@@ -2602,7 +2876,13 @@ impl Engine {
         prompt.push_str("{\"tasks\":[{\"title\":\"动宾结构，不超过30字\",\"role_id\":\"role-dev\",\"spec_md\":\"任务简报：背景、要改什么、约束\",\"acceptance\":[\"可验证的验收标准\"],\"verify_cmd\":\"可选验证命令\",\"depends_on\":[]}]}\n");
         prompt.push_str("规则：\n- 每个任务 15-30 分钟可完成、改动聚焦；大需求拆成 2-5 个子任务，用 depends_on（从 0 开始的索引）表达先后。\n");
         prompt.push_str("- role_id 只能从下面角色清单里选；实现类用 role-dev，方案设计 role-architect，测试 role-qa，审查 role-reviewer，需求梳理 role-product。\n");
-        prompt.push_str("- 代码块之外的文字会直接显示给用户，保持精炼；还不需要建任务时不要输出代码块。\n- 只讨论需求和任务，不执行代码修改。\n\n");
+        prompt.push_str(
+            "- 代码块之外的文字会直接显示给用户，保持精炼；还不需要建任务时不要输出代码块。\n",
+        );
+        prompt.push_str("3. 用户明确要你长期记住某件事（例如「记住你叫老登」「记住这个约定」）时，除了文字确认，必须在回答最末尾附上一个 ```flc-memory 代码块，内容是纯 JSON（块内不要写注释和别的文字）：\n");
+        prompt.push_str("{\"memories\":[{\"title\":\"简短标题\",\"content\":\"要记住的内容，写成以后脱离上下文也看得懂的完整一句话\",\"kind\":\"fact\",\"scope\":\"global\"}]}\n");
+        prompt.push_str("- kind 只能是 fact / convention / decision / pitfall / api / lesson；用户说「系统级 / 全局 / 跨项目 / 长期」用 scope=global，属于某个项目仓库的用 project。\n");
+        prompt.push_str("- 只有用户明确要求记住时才输出这个代码块；不要假装记住却不输出。\n- 只讨论需求、任务和记忆，不执行代码修改。\n\n");
         if let Some((name, desc, repo, conv)) = &proj {
             prompt.push_str(&format!(
                 "当前项目：{name}\n项目描述：{}\n仓库：{repo}\n",
@@ -2690,21 +2970,54 @@ impl Engine {
         let (prompt, cwd) = self.build_chat_prompt(&conv_id, &project_id)?;
         let (bin, extra) = self.codex_launch();
         let res = codex::exec_once(&bin, &extra, &cwd, &prompt, Duration::from_secs(240));
-        let (content, meta) = match res {
+        let (content, mut meta) = match res {
             Ok(reply) => {
                 let (clean, tasks) = parse_task_proposals(&reply);
+                let (clean, memories) = parse_memory_proposals(&clean);
                 let body = if clean.is_empty() {
                     "（模型只返回了任务提案，没有正文）".to_string()
                 } else {
                     clean
                 };
-                (body, json!({"tasks": tasks}))
+                (body, json!({"tasks": tasks, "memories": memories}))
             }
             Err(e) => (format!("（这次没能拿到回复：{e}）"), json!({"error": e})),
         };
         let asst_id = new_id("msg");
         let t_asst = now();
         let tasks = meta.get("tasks").cloned().unwrap_or(json!([]));
+        // 对话里用户要求记住的事：直接落成「生效中」记忆（用户明确指令，不再等审校）
+        let mut saved_memories: Vec<Value> = vec![];
+        for m in meta
+            .get("memories")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let scope = if m.get("scope").and_then(|v| v.as_str()) == Some("global") {
+                "global"
+            } else {
+                "project"
+            };
+            let kind = normalize_mem_kind(m.get("kind").and_then(|v| v.as_str()).unwrap_or("fact"));
+            let payload = json!({
+                "scope": scope,
+                "scope_id": if scope == "global" { "" } else { project_id.as_str() },
+                "kind": kind,
+                "title": m.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                "content": m.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                "status": "active",
+                "evidence": [format!("chat:{conv_id}")],
+            });
+            if let Ok(r) = self.add_memory(&payload) {
+                saved_memories.push(json!({"id": r.get("id"), "title": payload["title"], "kind": kind, "scope": scope}));
+            }
+        }
+        if !saved_memories.is_empty() {
+            if let Some(o) = meta.as_object_mut() {
+                o.insert("saved_memories".into(), json!(saved_memories));
+            }
+        }
         {
             let c = self.db.lock().unwrap();
             c.execute(
@@ -2728,6 +3041,7 @@ impl Engine {
                 "meta": meta, "created_at": t_asst,
             },
             "tasks": tasks,
+            "memories": saved_memories,
         }))
     }
 

@@ -51,7 +51,7 @@ export const STATUS = {
   review: { label: '待验收', color: '#c1904a', col: 'review' },
   done: { label: '已完成', color: '#4a997a', col: 'done' },
   blocked: { label: '阻塞', color: '#c2595d', col: 'blocked' },
-  cancelled: { label: '已取消', color: '#9aa0aa', col: 'done' },
+  cancelled: { label: '已取消', color: '#9aa0aa', col: 'cancelled' },
 };
 
 export const RUN_STATUS = {
@@ -69,9 +69,9 @@ export const KIND_ICON = {
 
 export const MEM_KIND = { pitfall: '坑点', convention: '规约', decision: '决策', fact: '事实', api: '接口', lesson: '教训' };
 
-/** 看板分列：todo 列合并 todo+ready，done 列合并 done+cancelled */
+/** 看板分列：todo 列合并 todo+ready；done 只放已完成，已取消单独一列（不算完成，可重新派发） */
 export function groupBoard(tasks) {
-  const cols = { todo: [], running: [], review: [], done: [], blocked: [] };
+  const cols = { todo: [], running: [], review: [], done: [], blocked: [], cancelled: [] };
   for (const t of tasks || []) {
     const s = STATUS[t.status] || STATUS.todo;
     cols[s.col].push(t);

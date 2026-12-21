@@ -86,6 +86,7 @@ function invokeMap(cmd, p = {}) {
     case 'approve_approval': return cli(['approve', '--approval', s(p.approval_id), '--decision', s(p.decision || 'accept')]);
     case 'list_approvals': return cli(['approvals', ...(p.pending_only ? ['--pending'] : [])]);
     case 'list_memories': return cli(['memories', ...opt('--project', p.project_id)]);
+    case 'import_memories_md': return cli(['import-memories', '--path', s(p.path)]);
     case 'add_memory': return cli(['memory-add', ...opt('--scope', p.scope || 'project'), ...opt('--project', p.scope_id), ...opt('--kind', p.kind), ...opt('--title', p.title), ...opt('--content', p.content), ...opt('--status', p.status || 'candidate'), ...opt('--source-run', p.source_run_id)]);
     case 'set_memory_status': return cli(['memory-status', '--id', s(p.id), '--status', s(p.status)]);
     case 'recent_activity': return cli(['activity', '--limit', s(p.limit || 50)]);
@@ -132,6 +133,12 @@ async function seed() {
   mem(['--kind', 'fact', '--content', 'verify_cmd 由引擎在运行结束后执行，退出码 0 记 ok=true。'], '验证命令使用 grep -q，退出码即结果');
   mem(['--kind', 'convention', '--content', 'commit 正文写「改了什么 + 为什么」，一行标题不超过 50 字。', '--status', 'active'], '提交信息统一中文，说明改了什么与为何');
   mem(['--kind', 'decision', '--content', 'WIP_LIMIT=1，工作区共享时提高并发会互踩。', '--status', 'active'], '默认单项目并发 1，不靠提高并发提速');
+  // 导入用的样例 md（记忆/规约文件）
+  try {
+    const fsp = await import('node:fs');
+    fsp.writeFileSync(path.join(DATA, 'seed-memory.md'), '# 老项目规矩\n\n## 一、安全红线\n\n- 只允许访问 ~/.hermes 和 /opt\n- 越界先要授权，别自己翻目录\n\n## 二、发布口径\n\n- 生产部署必须人工确认，不许自动部署\n- 发布前先跑一遍全量测试\n\n## 短段\n\n太短\n');
+  } catch {}
+
   // 待审批：挂一条等待审批的运行 + 一条 pending 审批（owner_pid 用本进程，避免被 bootstrap 当作孤儿回收）
   try {
     const { DatabaseSync } = await import('node:sqlite');
@@ -408,6 +415,21 @@ try {
     const after = cli(['task', '--id', cancelId]);
     if (after.task?.status !== 'cancelled') throw new Error(`取消任务没生效，当前状态 ${after.task?.status}`);
     report.push('取消任务确认框 ✓');
+    // 取消的任务不进「已完成」，而是待办/已取消分列，并且能重新派发
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    await gotoPage('board');
+    await waitText('已取消');
+    await page.waitForTimeout(600);
+    const inDone = await page.locator('.col-done .tcard').filter({ hasText: after.task.title }).count();
+    if (inDone) throw new Error('已取消的任务不该出现在「已完成」列');
+    const inCancel = page.locator('.col-cancelled .tcard').filter({ hasText: after.task.title });
+    if (!(await inCancel.count())) throw new Error('已取消的任务没有出现在「已取消」列');
+    const retryBtn = inCancel.first().locator('[data-act="dispatch"]');
+    if (!(await retryBtn.count())) throw new Error('已取消的任务没有「重新派发」按钮');
+    await shot('03-board-cancelled');
+    report.push('已取消独立一列 + 可重新派发 ✓');
+    // 「重新派发」后端预检放行（cancelled 可派发）由 Rust 侧和 CLI 探针单独验证，这里只点按钮不真的起 codex
   }
   // 关抽屉（点遮罩或 Esc）
   await page.keyboard.press('Escape');
@@ -426,6 +448,17 @@ try {
   await shot('05-memory');
   const memActive = page.locator('[data-act="mem-filter"][data-f="active"]');
   if (await memActive.count()) { await memActive.first().click(); await page.waitForTimeout(600); await shot('05-memory-active'); }
+  // 导入 Markdown：每个标题一条，重复/过短的跳过
+  await page.locator('[data-act="import-memory-md"]').click();
+  await page.waitForSelector('form[data-form="import-md"] input[name="path"]', { timeout: 3000 });
+  await page.locator('form[data-form="import-md"] input[name="path"]').fill(path.join(DATA, 'seed-memory.md'));
+  await page.locator('form[data-form="import-md"] button[type="submit"]').click();
+  await page.waitForTimeout(1200);
+  const memText = await page.locator('#main').innerText();
+  if (!/安全红线/.test(memText) || !/发布口径/.test(memText)) throw new Error('导入 Markdown 后记忆库看不到新条目');
+  if (/短段/.test(memText)) throw new Error('过短的段落不该被导入');
+  await shot('05-memory-imported');
+  report.push('导入 Markdown 记忆 ✓');
   report.push('记忆库 ✓');
 
   // 6) 角色团队

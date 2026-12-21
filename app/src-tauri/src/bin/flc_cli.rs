@@ -238,6 +238,11 @@ fn main() {
             arg(&args, "--project").as_deref(),
             arg(&args, "--status").as_deref(),
         )),
+        "import-memories" => eng.import_memories_md(&json!({
+            "path": arg(&args, "--path").unwrap_or_default(),
+            "scope": arg(&args, "--scope").unwrap_or_else(|| "global".into()),
+            "scope_id": arg(&args, "--project").unwrap_or_default(),
+        })),
         "runs" => Ok(eng.runs(30)),
         "settings" => Ok(eng.settings_info()),
         "settings-set" => {
@@ -274,7 +279,7 @@ fn main() {
             "text": arg(&args, "--text").unwrap_or_default(),
         })),
         _ => {
-            println!("用法：flc-cli <bootstrap|project-add|project-list|project-update|project-delete|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs|settings|settings-set|open-path|conv-add|conv-list|conv-delete|chat-list|chat-add|chat-send> [参数]");
+            println!("用法：flc-cli <bootstrap|project-add|project-list|project-update|project-delete|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|import-memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs|settings|settings-set|open-path|conv-add|conv-list|conv-delete|chat-list|chat-add|chat-send> [参数]");
             return;
         }
     };
