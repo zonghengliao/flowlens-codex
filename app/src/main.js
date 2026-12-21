@@ -59,6 +59,7 @@ const S = {
   modal: null, loading: false, tickBusy: false,
   chat: { convs: [], convId: null, msgs: [], busy: false, draft: '', created: {} },
   settings: null, settingsDirty: true,
+  approvalsSeen: null, // 已见过的待审批 id；null 表示首轮（只记录不弹通知）
 };
 
 // ---------- 基础设施 ----------
@@ -93,6 +94,7 @@ function statusPill(st) {
 }
 
 // ---------- 主题（亮 / 暗 · 写入 localStorage，首屏由 index.html 内联脚本预置） ----------
+const APPROVAL_KIND = { command: '命令执行', file_change: '文件修改', network: '网络访问', other: '其他' };
 const THEME_KEY = 'flc.theme';
 function getTheme() { return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'; }
 function setTheme(t, persist = true) {
@@ -112,7 +114,7 @@ async function refreshPageData() {
     S.tasks = await inv('list_tasks', { project_id: S.projectId });
     tasksAll.push(...S.tasks);
   } else S.tasks = [];
-  if (S.page === 'approvals' || (S.boot && S.boot.pending_approvals > 0)) S.approvals = await inv('list_approvals', { pending_only: false });
+  if (S.page === 'approvals' || (S.boot && S.boot.pending_approvals > 0) || (S.approvals || []).some((a) => a.status === 'pending')) S.approvals = await inv('list_approvals', { pending_only: false });
   if (S.page === 'memory') S.memories = await inv('list_memories', { project_id: S.projectId || '' });
   if (S.page === 'projects') S.projects = await inv('list_projects');
   if (S.page === 'roles') S.roles = await inv('list_roles');
@@ -152,6 +154,7 @@ async function tick(force = false) {
   try {
     await refreshBoot();
     await refreshPageData();
+    syncApprovalAlerts();
     renderChrome();
     renderMain();
     if (S.page === 'overview') updateElapsed();
@@ -194,6 +197,51 @@ function renderChrome() {
     <div><span class="live-dot ${run ? 'on' : ''}"></span>${run ? '引擎运行中' : '引擎待命'}</div>
     <div>WIP 上限 <b>${b.wip_limit ?? 1}</b> · 自动派发 <b>${b.auto_dispatch ? '开' : '关'}</b></div>
     <div class="sf-path" title="数据目录：${esc(b.data_dir || '')}">数据 <b>${esc(b.data_dir || '')}</b></div>`);
+  setHtml('alertDock', renderApprovalAlert());
+}
+
+// 待审批提醒：有待审批就在顶栏下面挂一条横幅（占文档流、不遮任何按钮），可直接拍板或跳审批页
+function renderApprovalAlert() {
+  const pending = (S.approvals || []).filter((a) => a.status === 'pending');
+  if (!pending.length) return '';
+  if (S.page === 'approvals') return ''; // 已经在审批页，不用再挂提醒
+  if (S.approvalsDismissed) {
+    return `<button class="appr-stub" data-act="expand-alert" title="展开审批提醒"><span class="aa-dot"></span>${pending.length} 条待审批 · 点开处理</button>`;
+  }
+  const a = pending[0];
+  const more = pending.length > 1 ? `<span class="aa-more">还有 ${pending.length - 1} 条</span>` : '';
+  const summary = String(summarizeApproval(a.kind, a.request)).replace(/\s+/g, ' ').slice(0, 120);
+  return `<div class="appr-alert" role="alert">
+    <span class="aa-dot"></span>
+    <span class="aa-tag">需要你审批</span>${more}
+    <span class="aa-title">${esc(a.task_title || a.task_id)} · ${esc(APPROVAL_KIND[a.kind] || a.kind)} · ${a.risk === 'high' ? '高风险' : '中风险'}</span>
+    <code class="aa-pre" title="${esc(summary)}">${esc(summary)}</code>
+    <span class="aa-acts">
+      <button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">${IC.check} 允许一次</button>
+      <button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">${IC.x} 拒绝</button>
+      <button class="btn ghost sm" data-act="goto-approvals">去审批页 →</button>
+      <button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">看任务</button>
+      <button class="xbtn sm" data-act="dismiss-alert" title="收起提醒（审批不会被自动处理）">${IC.x}</button>
+    </span>
+  </div>`;
+}
+
+// 新冒出来的待审批：桌面通知 + 提示，并把数量挂到 Dock 角标
+function syncApprovalAlerts() {
+  const pending = (S.approvals || []).filter((a) => a.status === 'pending');
+  const ids = pending.map((a) => a.id);
+  const dock = (n) => { try { window.__TAURI__?.window?.getCurrentWindow?.().setBadgeCount?.(n || undefined); } catch (e) {} };
+  dock(ids.length);
+  if (S.approvalsSeen === null) { S.approvalsSeen = new Set(ids); return; } // 首轮不刷通知
+  const fresh = pending.filter((a) => !S.approvalsSeen.has(a.id));
+  for (const id of ids) S.approvalsSeen.add(id);
+  for (const a of fresh) {
+    const title = 'FlowLens · 需要你审批';
+    const body = `${a.task_title || a.task_id} · ${APPROVAL_KIND[a.kind] || a.kind}：${String(summarizeApproval(a.kind, a.request)).replace(/\s+/g, ' ').slice(0, 140)}`;
+    S.approvalsDismissed = false;
+    toast('有新的审批请求，右上角可直接处理', 'warn');
+    inv('notify', { title, body }).catch(() => {});
+  }
 }
 
 // ---------- 页面分发 ----------
@@ -546,7 +594,7 @@ function renderApprovals() {
   const hist = all.filter((a) => a.status !== 'pending').slice(0, 30);
   const pendHtml = pending.map((a) => {
     const summary = summarizeApproval(a.kind, a.request);
-    const klabel = { command: '命令执行', file_change: '文件修改', network: '网络访问', other: '其他' }[a.kind] || a.kind;
+    const klabel = APPROVAL_KIND[a.kind] || a.kind;
     return `<div class="appr pending">
       <div class="ah"><span class="chip amber">${IC.approvals} 待审批</span><span class="chip ${a.risk === 'high' ? 'red' : 'amber'}">${a.risk === 'high' ? '高风险' : '中风险'}</span><span class="chip">${klabel}</span><span class="t">${esc(a.task_title || a.task_id)}</span><span class="chip mono" style="margin-left:auto">${esc(a.id)}</span></div>
       <pre>${esc(summary)}</pre>
@@ -814,7 +862,23 @@ function drawerApprovals(d) {
 
 // ---------- 弹窗 ----------
 
-function closeModal() { S.modal = null; const w = document.getElementById('modalWrap'); w.className = ''; w.innerHTML = ''; }
+let _confirmResolve = null;
+function closeModal() {
+  S.modal = null;
+  const w = document.getElementById('modalWrap'); w.className = ''; w.innerHTML = '';
+  if (_confirmResolve) { const r = _confirmResolve; _confirmResolve = null; r(false); }
+}
+
+// 应用内确认框（替代原生 confirm()：Tauri 的 webview 不弹原生框，点了像没反应）
+function askConfirm(text, opts = {}) {
+  return new Promise((resolve) => {
+    _confirmResolve = resolve;
+    const ok = opts.okLabel || '确认';
+    const cls = opts.danger === false ? 'btn primary' : 'btn danger';
+    openModal(`<div class="modal"><h3>${esc(opts.title || '请确认')}</h3><div class="msub">${esc(text)}</div>
+      <div class="mfoot"><button type="button" class="btn ghost" data-act="confirm-no">${esc(opts.cancelLabel || '取消')}</button><button type="button" class="${cls}" data-act="confirm-yes">${esc(ok)}</button></div></div>`);
+  });
+}
 
 function openModal(html) {
   S.modal = { open: true };
@@ -977,7 +1041,7 @@ async function act(name, el, ev) {
       break;
     }
     case 'chat-del': {
-      if (!confirm('删除这条对话？已创建的任务不受影响。')) break;
+      if (!(await askConfirm('删除这条对话？已创建的任务不受影响。', { title: '删除对话', okLabel: '删除' }))) break;
       try {
         await inv('delete_conversation', { id });
         if (S.chat.convId === id) { S.chat.convId = null; S.chat.msgs = []; }
@@ -1006,7 +1070,7 @@ async function act(name, el, ev) {
       const p = (S.projects || []).find((x) => x.id === id);
       if (!p) break;
       const extra = p.task_total > 0 ? `\n项目下 ${p.task_total} 个任务记录会保留在库里，但不再显示在界面上。` : '';
-      if (!confirm(`删除项目「${p.name}」？${extra}`)) break;
+      if (!(await askConfirm(`删除项目「${p.name}」？${extra}`, { title: '删除项目', okLabel: '删除项目' }))) break;
       try {
         await inv('delete_project', { id });
         S.projects = await inv('list_projects');
@@ -1024,6 +1088,11 @@ async function act(name, el, ev) {
     case 'new-task': openTaskModal(); break;
     case 'new-memory': openMemoryModal(); break;
     case 'close-modal': closeModal(); break;
+    case 'confirm-yes': { const r = _confirmResolve; _confirmResolve = null; S.modal = null; const w = document.getElementById('modalWrap'); w.className = ''; w.innerHTML = ''; if (r) r(true); break; }
+    case 'confirm-no': closeModal(); break;
+    case 'goto-approvals': S.page = 'approvals'; S.approvalsDismissed = false; await refreshPageData(); renderChrome(); renderMain(); break;
+    case 'dismiss-alert': S.approvalsDismissed = true; renderChrome(); break;
+    case 'expand-alert': S.approvalsDismissed = false; renderChrome(); break;
     case 'open-task': S.drawerId = id; S.drawerTab = 'overview'; S.detail = null; try { S.detail = await inv('task_detail', { task_id: id }); renderDrawer(); } catch (e) { toast(e.message || String(e), 'err'); } break;
     case 'events-more': {
       const d = S.detail;
@@ -1049,7 +1118,7 @@ async function act(name, el, ev) {
       break;
     }
     case 'interrupt': {
-      if (!confirm('确定中断当前运行？任务会进入阻塞，可重新派发。')) break;
+      if (!(await askConfirm('确定中断当前运行？任务会进入阻塞，可重新派发。', { title: '中断运行', okLabel: '中断运行' }))) break;
       try { await inv('interrupt_run', { run_id: el.dataset.run }); toast('已发送中断请求', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
       break;
     }
@@ -1064,7 +1133,7 @@ async function act(name, el, ev) {
     }
     case 'reject': openRejectModal(id); break;
     case 'cancel-task': {
-      if (!confirm('取消这个任务？未完成的子任务会一起取消。')) break;
+      if (!(await askConfirm('取消这个任务？未完成的子任务会一起取消。', { title: '取消任务', okLabel: '取消任务' }))) break;
       try { await inv('cancel_task', { task_id: id }); toast('已取消', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
       break;
     }

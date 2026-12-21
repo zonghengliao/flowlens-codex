@@ -187,6 +187,53 @@ fn open_path(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.open_path(&s(&payload, "kind"))
 }
 
+/// 系统桌面通知（待审批等需要人拍板的事件）。
+/// macOS 走 osascript `display notification`，不引第三方依赖；其它平台暂为空操作。
+#[tauri::command]
+fn notify(payload: Value) -> Result<Value, String> {
+    let title = s(&payload, "title");
+    let body = s(&payload, "body");
+    let _ = os_notify(&title, &body);
+    Ok(json!({"ok": true}))
+}
+
+#[cfg(target_os = "macos")]
+fn os_notify(title: &str, body: &str) -> std::io::Result<()> {
+    let script = format!(
+        "display notification {} with title {} subtitle \"FlowLens Codex\"",
+        applescript_str(body),
+        applescript_str(title)
+    );
+    std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_notify(_title: &str, _body: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// 把任意文本包成 AppleScript 字符串字面量（转义反斜杠、双引号，换行压成空格）
+fn applescript_str(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(300)
+        .collect();
+    format!("\"{}\"", flat.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 #[tauri::command]
 fn list_conversations(state: State<Engine>, payload: Value) -> Value {
     let p = s(&payload, "project_id");
@@ -254,6 +301,7 @@ pub fn run() {
             settings_info,
             update_settings,
             open_path,
+            notify,
             list_conversations,
             create_conversation,
             delete_conversation,
@@ -266,6 +314,12 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn applescript_str_escapes_quotes_and_newlines() {
+        let out = super::applescript_str("a\"b\\c\nd");
+        assert_eq!(out, "\"a\\\"b\\\\c d\"");
+    }
+
     use crate::db;
     use crate::engine::Engine;
     use rusqlite::Connection;

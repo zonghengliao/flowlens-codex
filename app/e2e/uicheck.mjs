@@ -95,6 +95,8 @@ function invokeMap(cmd, p = {}) {
     case 'settings_info': return cli(['settings']);
     case 'update_settings': return cli(['settings-set', ...opt('--data-dir', p.data_dir), ...opt('--codex-bin', p.codex_bin), ...opt('--codex-args', p.codex_args)]);
     case 'open_path': return cli(['open-path', '--kind', s(p.kind || 'data')]);
+    case 'notify': return { ok: true };
+    case 'task_events': return cli(['task-events', '--id', s(p.task_id), ...opt('--before', p.before_id), ...opt('--limit', p.limit || 300)]);
     case 'list_conversations': return cli(['conv-list', ...opt('--project', p.project_id)]);
     case 'create_conversation': return cli(['conv-add', ...opt('--project', p.project_id), ...opt('--title', p.title)]);
     case 'delete_conversation': return cli(['conv-delete', '--id', s(p.id)]);
@@ -106,7 +108,7 @@ function invokeMap(cmd, p = {}) {
 
 // ---------- 造数据 ----------
 let SEEDED_PROJECT = null;
-function seed() {
+async function seed() {
   if (!REPO) { console.error('--seed 需要同时给 --repo <git 仓库路径>'); process.exit(2); }
   const existing = cli(['project-list']).find((x) => x.repo_path === REPO);
   const prj = existing || cli(['project-add', '--name', '云枢控制台', '--repo', REPO,
@@ -130,6 +132,20 @@ function seed() {
   mem(['--kind', 'fact', '--content', 'verify_cmd 由引擎在运行结束后执行，退出码 0 记 ok=true。'], '验证命令使用 grep -q，退出码即结果');
   mem(['--kind', 'convention', '--content', 'commit 正文写「改了什么 + 为什么」，一行标题不超过 50 字。', '--status', 'active'], '提交信息统一中文，说明改了什么与为何');
   mem(['--kind', 'decision', '--content', 'WIP_LIMIT=1，工作区共享时提高并发会互踩。', '--status', 'active'], '默认单项目并发 1，不靠提高并发提速');
+  // 待审批：挂一条等待审批的运行 + 一条 pending 审批（owner_pid 用本进程，避免被 bootstrap 当作孤儿回收）
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(DATA, 'flowlens-codex.db'));
+    if (!db.prepare('SELECT id FROM task_runs WHERE id=?').get('run_uicheck_appr')) {
+      const tAppr = tid('评审登录态与权限模型');
+      const ts = Math.floor(Date.now() / 1000);
+      db.prepare("INSERT INTO task_runs (id,task_id,attempt,engine,status,started_at,owner_pid) VALUES (?,?,1,'app-server','waiting_approval',?,?)").run('run_uicheck_appr', tAppr, ts, process.pid);
+      db.prepare("INSERT INTO approvals (id,task_id,run_id,rpc_id,kind,request_json,risk,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)").run('apr_uicheck_1', tAppr, 'run_uicheck_appr', 1, 'command', JSON.stringify({ command: 'cargo test --workspace' }), 'mid', 'pending', ts);
+    }
+    db.close();
+  } catch (e) {
+    console.log('seed approval skipped:', e.message);
+  }
   console.log(`seeded project=${P}`);
 }
 
@@ -153,7 +169,7 @@ const BASE = `http://127.0.0.1:${server.address().port}/`;
 // ---------- 启动浏览器 ----------
 fs.mkdirSync(OUT, { recursive: true });
 fs.mkdirSync(DATA, { recursive: true });
-if (SEED) seed();
+if (SEED) await seed();
 
 const browser = await pw.chromium.launch({ channel: 'chrome', headless: true });
 const page = await browser.newPage({ viewport: { width: 1480, height: 940 }, deviceScaleFactor: 2 });
@@ -231,6 +247,25 @@ try {
   // 1) 指挥中心
   await waitText('指挥中心');
   await shot('01-overview');
+
+  // 1b) 审批提醒卡：有待审批就挂在右上角，可直接拍板
+  if (await page.locator('.appr-alert').count()) {
+    const alertText = await page.locator('.appr-alert').innerText();
+    if (!/需要你审批/.test(alertText) || !/评审登录态与权限模型/.test(alertText)) throw new Error('审批提醒卡内容不对：' + alertText.slice(0, 80));
+    await shot('01b-approval-alert');
+    // 点「去审批页」应直接跳到审批页，待审批那一条在列表里
+    await page.locator('.appr-alert [data-act="goto-approvals"]').click();
+    await waitText('审批');
+    await page.waitForTimeout(500);
+    const listText = await page.locator('#main').innerText();
+    if (!/评审登录态与权限模型/.test(listText)) throw new Error('跳转审批页后看不到待审批条目');
+    report.push('审批提醒卡 + 跳转审批页 ✓');
+    await gotoPage('overview');
+    await waitText('指挥中心');
+    await page.waitForTimeout(700);
+  } else {
+    throw new Error('审批提醒卡：有 pending 审批但界面上没出现');
+  }
   report.push('指挥中心 ✓');
 
   // 精修体检：胶囊导航不裁切不重叠、浮雕阴影生效、环形图/柱状图有数据、时钟在走、主题按钮在
@@ -360,6 +395,19 @@ try {
       await page.waitForTimeout(500);
       await shot(`03-drawer-${tab}`);
     }
+  }
+  // 取消任务：应用内确认框 → 确认后状态变 cancelled
+  const cancelBtn = page.locator('.drawer [data-act="cancel-task"]').first();
+  if (await cancelBtn.count()) {
+    const cancelId = await cancelBtn.getAttribute('data-id');
+    await cancelBtn.click();
+    await page.waitForSelector('[data-act="confirm-yes"]', { timeout: 3000 });
+    await shot('03-cancel-confirm');
+    await page.locator('[data-act="confirm-yes"]').click();
+    await page.waitForTimeout(900);
+    const after = cli(['task', '--id', cancelId]);
+    if (after.task?.status !== 'cancelled') throw new Error(`取消任务没生效，当前状态 ${after.task?.status}`);
+    report.push('取消任务确认框 ✓');
   }
   // 关抽屉（点遮罩或 Esc）
   await page.keyboard.press('Escape');
