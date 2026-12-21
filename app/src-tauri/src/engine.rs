@@ -295,6 +295,8 @@ impl Engine {
 
     pub fn bootstrap(&self) -> Value {
         self.reclaim_orphans();
+        // 每日自动备份：20 小时内没有新备份就备一份（失败不阻塞启动）
+        let _ = self.auto_backup_if_due();
         // 兜底：所属运行早已不在进行中、却还挂着 pending 的审批，一并标失效
         {
             let c = self.db.lock().unwrap();
@@ -373,6 +375,7 @@ impl Engine {
             "active_run": active_run, "db_size": db_size, "data_dir": db::data_dir().to_string_lossy(),
             "codex_version": codex_version_for(&codex_bin), "wip_limit": WIP_LIMIT,
             "auto_dispatch": self.auto_dispatch(),
+            "backups": self.list_backups(),
         })
     }
 
@@ -863,6 +866,258 @@ impl Engine {
             json!({"path": path.to_string_lossy()}),
         );
         Ok(json!({"path": path.to_string_lossy(), "size": size, "kept": olds.len() + 1}))
+    }
+
+    /// 审批自动放行规则（每行一条命令前缀）
+    pub fn auto_approve_rules_text(&self) -> String {
+        let c = self.db.lock().unwrap();
+        get_setting(&c, "auto_approve_rules").unwrap_or_default()
+    }
+
+    pub fn list_auto_approve_rules(&self) -> Value {
+        let text = self.auto_approve_rules_text();
+        let rules: Vec<&str> = text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        json!({"rules": rules, "count": rules.len()})
+    }
+
+    pub fn set_auto_approve_rules(&self, p: &Value) -> Result<Value, String> {
+        let raw = match p.get("rules") {
+            Some(Value::String(t)) => t.clone(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let mut rules: Vec<String> = Vec::new();
+        for line in raw.lines() {
+            let r = line.trim();
+            if r.is_empty() || r.starts_with('#') {
+                continue;
+            }
+            if r.chars().count() > 200 {
+                return Err(format!(
+                    "规则过长（最多 200 字符）：{}",
+                    r.chars().take(30).collect::<String>()
+                ));
+            }
+            let low = r.to_lowercase();
+            for bad in [
+                "rm -rf",
+                "sudo ",
+                "chmod -r",
+                "chown -r",
+                "mkfs",
+                "dd if=",
+                "> /dev/sd",
+                "| sh",
+                "| bash",
+                "git push --force",
+                "git reset --hard",
+            ] {
+                if low.contains(bad) {
+                    return Err(format!(
+                        "规则包含危险命令片段「{}」，拒绝保存：{}",
+                        bad.trim(),
+                        r
+                    ));
+                }
+            }
+            if !rules.contains(&r.to_string()) {
+                rules.push(r.to_string());
+            }
+        }
+        if rules.len() > 50 {
+            return Err("规则最多 50 条".into());
+        }
+        let text = rules.join("\n");
+        let c = self.db.lock().unwrap();
+        db::set_setting(&c, "auto_approve_rules", &text);
+        db::audit(
+            &c,
+            "human",
+            "set_auto_approve_rules",
+            "settings",
+            json!({"rules": rules}),
+        );
+        Ok(json!({"rules": rules, "count": rules.len()}))
+    }
+
+    /// 最近备份列表（新→旧）
+    pub fn list_backups(&self) -> Value {
+        let dir = db::data_dir().join("backups");
+        let mut out: Vec<(String, u64, i64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if !(name.starts_with("flowlens-codex-") && name.ends_with(".db")) {
+                    continue;
+                }
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                out.push((name, size, mtime));
+            }
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        json!(out
+            .into_iter()
+            .map(|(name, size, mtime)| json!({
+                "name": name,
+                "path": dir.join(&name).to_string_lossy(),
+                "size": size,
+                "mtime": mtime,
+            }))
+            .collect::<Vec<_>>())
+    }
+
+    /// 距上次备份超过 20 小时就自动备一份（启动时调用）
+    fn auto_backup_if_due(&self) -> Result<bool, String> {
+        let latest = self
+            .list_backups()
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|b| b["mtime"].as_i64())
+            .unwrap_or(0);
+        if now() - latest < 20 * 3600 {
+            return Ok(false);
+        }
+        self.backup_db()?;
+        Ok(true)
+    }
+
+    /// 导出任务为 Markdown（含简报/验收/运行/交接包/最近事件），写到 <data>/exports/
+    pub fn export_task_md(&self, task_id: &str) -> Result<Value, String> {
+        let det = self.task_detail(task_id)?;
+        let t = &det["task"];
+        let mut md = String::new();
+        let title = t["title"].as_str().unwrap_or("未命名任务");
+        md.push_str(&format!("# {title}\n\n"));
+        md.push_str(&format!(
+            "- 任务：`{}`\n- 状态：{} · 角色：{}\n- 创建：{}",
+            task_id,
+            t["status"].as_str().unwrap_or(""),
+            t["role_name"].as_str().unwrap_or(""),
+            fmt_ts(t["created_at"].as_i64().unwrap_or(0)),
+        ));
+        if let Some(d) = t["done_at"].as_i64() {
+            md.push_str(&format!(" · 完成：{}", fmt_ts(d)));
+        }
+        md.push_str(&format!(
+            "\n- 仓库内验证命令：{}\n\n## 任务简报\n\n{}\n\n## 验收标准\n\n",
+            t["verify_cmd"].as_str().unwrap_or("（用项目默认）"),
+            t["spec_md"].as_str().unwrap_or("（空）").trim(),
+        ));
+        for a in t["acceptance"].as_array().into_iter().flatten() {
+            md.push_str(&format!("- [ ] {}\n", a.as_str().unwrap_or("")));
+        }
+        let runs = det["runs"].as_array().cloned().unwrap_or_default();
+        if !runs.is_empty() {
+            md.push_str(
+                "\n## 运行记录\n\n| # | 状态 | 开始 | 耗时 | 原因 |\n|---|---|---|---|---|\n",
+            );
+            for r in &runs {
+                let st = r["started_at"].as_i64().unwrap_or(0);
+                let en = r["ended_at"].as_i64().unwrap_or(0);
+                let dur = if en > st {
+                    format!("{}m", (en - st) / 60)
+                } else {
+                    "—".into()
+                };
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    r["attempt"],
+                    r["status"].as_str().unwrap_or(""),
+                    fmt_ts(st),
+                    dur,
+                    r["exit_reason"].as_str().unwrap_or("").replace('|', "/"),
+                ));
+            }
+        }
+        let hs = det["handoffs"].as_array().cloned().unwrap_or_default();
+        if !hs.is_empty() {
+            md.push_str("\n## 交接包\n\n");
+            for h in hs.iter().rev() {
+                md.push_str(&format!(
+                    "### {} · {}\n\n",
+                    h["id"].as_str().unwrap_or(""),
+                    fmt_ts(h["created_at"].as_i64().unwrap_or(0))
+                ));
+                md.push_str(h["summary_md"].as_str().unwrap_or("（无摘要）").trim());
+                md.push_str("\n\n");
+                if let Some(files) = h["files"].as_array() {
+                    if !files.is_empty() {
+                        md.push_str("改动文件：\n\n");
+                        for f in files {
+                            md.push_str(&format!("- `{}`\n", f.as_str().unwrap_or("")));
+                        }
+                        md.push('\n');
+                    }
+                }
+                if let Some(tests) = h.get("tests") {
+                    if let Some(cmd) = tests["cmd"].as_str() {
+                        md.push_str(&format!(
+                            "验证：`{}` → {}\n\n",
+                            cmd,
+                            if tests["ok"].as_bool().unwrap_or(false) {
+                                "通过".to_string()
+                            } else {
+                                format!("失败 exit {}", tests["exit"])
+                            }
+                        ));
+                    }
+                }
+            }
+        }
+        let evs = det["events"].as_array().cloned().unwrap_or_default();
+        if !evs.is_empty() {
+            md.push_str("\n## 最近事件\n\n");
+            for e in evs.iter().rev().take(60) {
+                md.push_str(&format!(
+                    "- {} · {} · `{}`\n",
+                    fmt_ts(e["at"].as_i64().unwrap_or(0)),
+                    e["kind"].as_str().unwrap_or(""),
+                    e["actor"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+        let dir = db::data_dir().join("exports");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+        let slug: String = title
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(32)
+            .collect();
+        let fname = format!(
+            "{}-{}.md",
+            if slug.is_empty() { "task" } else { &slug },
+            task_id
+        );
+        let path = dir.join(fname);
+        std::fs::write(&path, md.as_bytes()).map_err(|e| format!("写导出文件失败: {e}"))?;
+        Ok(
+            json!({"path": path.to_string_lossy(), "size": md.len(), "handoffs": hs.len(), "runs": runs.len()}),
+        )
     }
 
     /// 运行已结束，但审批还挂在 pending 的标为 expired：否则待审批列表里会留下永远点不动的僵尸审批。
@@ -2737,6 +2992,93 @@ pub fn split_md_sections(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// unix 秒 → "YYYY-MM-DD HH:MM"（UTC+8 粗算，只用于导出文档）
+fn fmt_ts(ts: i64) -> String {
+    if ts <= 0 {
+        return "—".into();
+    }
+    let local = ts + 8 * 3600;
+    let days = local / 86400;
+    let secs = local % 86400;
+    let (h, mi) = (secs / 3600, (secs % 3600) / 60);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, h, mi)
+}
+
+/// 从审批请求里提取命令行
+pub fn approval_command(req: &Value) -> Option<String> {
+    for k in ["command", "commandLine", "cmd"] {
+        if let Some(v) = req.get(k) {
+            if let Some(x) = v.as_str() {
+                return Some(x.trim().to_string());
+            }
+            if let Some(arr) = v.as_array() {
+                let j = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !j.is_empty() {
+                    return Some(j.trim().to_string());
+                }
+            }
+        }
+    }
+    if let Some(it) = req.get("item") {
+        if let Some(x) = it.get("command") {
+            if let Some(t) = x.as_str() {
+                return Some(t.trim().to_string());
+            }
+            if let Some(arr) = x.as_array() {
+                let j = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !j.is_empty() {
+                    return Some(j.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 命中自动放行规则则返回该规则：仅对 command 生效，命令必须以规则文本开头且边界相符
+pub fn auto_approve_rule_hit(c: &Connection, kind: &str, req: &Value) -> Option<String> {
+    if kind != "command" {
+        return None;
+    }
+    let cmd = approval_command(req)?;
+    let text = get_setting(c, "auto_approve_rules").unwrap_or_default();
+    for line in text.lines() {
+        let rule = line.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        if !cmd.starts_with(rule) {
+            continue;
+        }
+        let rest = &cmd[rule.len()..];
+        let boundary = rest.is_empty()
+            || rest.starts_with(char::is_whitespace)
+            || rest.starts_with(|ch: char| matches!(ch, ';' | '|' | '&' | '('));
+        if boundary {
+            return Some(rule.to_string());
+        }
+    }
+    None
+}
+
 pub fn parse_task_proposals(text: &str) -> (String, Vec<Value>) {
     const FENCE: &str = "```flc-tasks";
     let Some(start) = text.find(FENCE) else {
@@ -2958,6 +3300,8 @@ impl Engine {
             "codex_args_env": std::env::var("FLC_CODEX_ARGS").unwrap_or_default(),
             "wip_limit": WIP_LIMIT,
             "auto_dispatch": auto,
+            "backups": self.list_backups(),
+            "auto_approve_rules": self.auto_approve_rules_text(),
             "version": env!("CARGO_PKG_VERSION"),
         })
     }
@@ -3043,6 +3387,8 @@ impl Engine {
                 .and_then(|x| x.parent().map(|y| y.to_path_buf()))
                 .ok_or("取不到程序所在目录")?,
             "worktrees" => db::data_dir().join("worktrees"),
+            "backups" => db::data_dir().join("backups"),
+            "exports" => db::data_dir().join("exports"),
             _ => return Err("未知目录".into()),
         };
         let _ = std::fs::create_dir_all(&p);

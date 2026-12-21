@@ -139,8 +139,8 @@ export function describeEvent(kind, payload) {
     case 'rejected': return `验收打回：${p.note || ''}`;
     case 'cancelled': return '任务已取消';
     case 'reopened': return '任务移回待办';
-    case 'approval': return `请求审批（${p.kind || p.method}）`;
-    case 'approval_decision': return `审批决定：${p.decision}（${p.method || ''}）`;
+    case 'approval': return p.auto ? `审批已自动放行（规则：${p.rule || ''}）` : `请求审批（${p.kind || p.method}）`;
+    case 'approval_decision': return p.actor === 'auto' || p.rule ? `审批自动接受（规则：${p.rule || ''}）` : `审批决定：${p.decision}（${p.method || ''}）`;
     case 'auto_dispatch_skip': return `自动派发跳过：${p.reason || ''}`;
     case 'error': return `引擎错误：${JSON.stringify(p).slice(0, 200)}`;
     default: return JSON.stringify(p).slice(0, 200);

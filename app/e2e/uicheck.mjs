@@ -87,6 +87,8 @@ function invokeMap(cmd, p = {}) {
     case 'update_task': return cli(['task-update', '--id', s(p.id), ...opt('--title', p.title), ...opt('--spec', p.spec_md), ...opt('--verify', p.verify_cmd), ...opt('--acceptance', (p.acceptance || []).join('|')), ...opt('--role', p.role_id)]);
     case 'delete_task': return cli(['task-delete', '--id', s(p.task_id)]);
     case 'backup_db': return cli(['backup-db']);
+    case 'export_task_md': return cli(['export-task', '--id', s(p.task_id)]);
+    case 'set_auto_approve_rules': return cli(['auto-approve-rules', '--rules', String(p.rules || '')]);
     case 'approve_approval': return cli(['approve', '--approval', s(p.approval_id), '--decision', s(p.decision || 'accept')]);
     case 'list_approvals': return cli(['approvals', ...(p.pending_only ? ['--pending'] : [])]);
     case 'list_memories': return cli(['memories', ...opt('--project', p.project_id)]);
@@ -493,6 +495,70 @@ try {
     if (await page.locator('.tcard').filter({ hasText: newTitle }).count()) throw new Error('删除后卡片还在看板上');
     await shot('03-board-deleted');
     report.push('删除任务 ✓');
+    // 导出任务 Markdown：抽屉点「导出 .md」→ 文件真的写到数据目录 exports/
+    await page.locator('.tcard').first().click();
+    await page.waitForTimeout(700);
+    const expBtn = page.locator('.drawer [data-act="export-task"]');
+    if (!(await expBtn.count())) throw new Error('抽屉里没有导出按钮');
+    const taskForExport = await page.locator('.drawer h2').first().innerText();
+    await expBtn.first().click();
+    await page.waitForTimeout(900);
+    const expDir = path.join(DATA, 'exports');
+    const expFiles = fs.existsSync(expDir) ? fs.readdirSync(expDir).filter((f) => f.endsWith('.md')) : [];
+    if (!expFiles.length) throw new Error('导出 .md 没生成文件');
+    const mdText = fs.readFileSync(path.join(expDir, expFiles[0]), 'utf8');
+    if (!mdText.startsWith('# ') || !mdText.includes('## 验收标准')) throw new Error('导出内容不完整: ' + mdText.slice(0, 80));
+    report.push('导出任务 Markdown ✓ (' + expFiles.length + ' 份)');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    // 记忆库搜索
+    await gotoPage('memory');
+    await waitText('记忆库');
+    await page.waitForTimeout(500);
+    const memSearch = page.locator('#memSearch');
+    if (!(await memSearch.count())) throw new Error('记忆库缺少搜索框');
+    const memAll = page.locator('.mem').count();
+    await memSearch.fill('不存在的关键字xyz');
+    await page.waitForTimeout(600);
+    if (await page.locator('.mem').count()) throw new Error('记忆搜索没生效，仍显示 ' + (await page.locator('.mem').count()) + ' 条');
+    await memSearch.fill('');
+    await page.waitForTimeout(500);
+    if ((await page.locator('.mem').count()) !== (await memAll)) throw new Error('清空记忆搜索后条数不一致');
+    report.push('记忆库搜索 ✓');
+    // 设置页备份列表
+    await gotoPage('settings');
+    await waitText('设置');
+    await page.waitForTimeout(500);
+    await page.locator('[data-act="backup-db"]').click();
+    await page.waitForTimeout(1200);
+    if (!(await page.locator('.bk-row').count())) throw new Error('设置页备份列表是空的');
+    await shot('08-settings-backups');
+    report.push('设置页备份列表 ✓');
+    // 审批自动放行规则：保存 → 库里生效 → 危险规则被拒绝；再清空
+    const rulesTa = page.locator('textarea[name="auto_approve_rules"]');
+    if (!(await rulesTa.count())) throw new Error('设置页缺少自动放行规则输入框');
+    await rulesTa.fill('cargo test\npnpm build');
+    await page.locator('[data-act="save-auto-approve"]').click();
+    await page.waitForTimeout(900);
+    let rr = cli(['auto-approve-rules']);
+    if ((rr.rules || []).join(',') !== 'cargo test,pnpm build') throw new Error('放行规则没保存: ' + JSON.stringify(rr));
+    let dangerErr = false;
+    try { cli(['auto-approve-rules', '--rules', 'sudo rm -rf /']); } catch (e) { dangerErr = true; }
+    if (!dangerErr) throw new Error('危险规则居然保存成功了');
+    await shot('08-settings-auto-approve');
+    await rulesTa.fill('');
+    await page.locator('[data-act="save-auto-approve"]').click();
+    await page.waitForTimeout(900);
+    rr = cli(['auto-approve-rules']);
+    if ((rr.rules || []).length) throw new Error('清空放行规则失败');
+    report.push('审批自动放行规则 ✓');
+    // 快捷键：⌘K 跳到看板并聚焦搜索框
+    await page.locator('body').click({ position: { x: 5, y: 5 } });
+    await page.keyboard.press('Meta+k');
+    await page.waitForTimeout(700);
+    const focusedId = await page.evaluate(() => document.activeElement && document.activeElement.id);
+    if (focusedId !== 'boardSearch') throw new Error('⌘K 没聚焦看板搜索框，当前焦点: ' + focusedId);
+    report.push('⌘K 聚焦搜索 ✓');
     // 「重新派发」后端预检放行（cancelled 可派发）由 Rust 侧和 CLI 探针单独验证，这里只点按钮不真的起 codex
   }
   // 关抽屉（点遮罩或 Esc）

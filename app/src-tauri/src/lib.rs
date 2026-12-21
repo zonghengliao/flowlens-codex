@@ -114,6 +114,16 @@ fn backup_db(state: State<Engine>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn set_auto_approve_rules(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.set_auto_approve_rules(&payload)
+}
+
+#[tauri::command]
+fn export_task_md(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.export_task_md(&s(&payload, "task_id"))
+}
+
+#[tauri::command]
 fn reopen_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.reopen_task(&s(&payload, "task_id"))?;
     Ok(json!({"ok": true}))
@@ -320,6 +330,8 @@ pub fn run() {
             update_task,
             delete_task,
             backup_db,
+            export_task_md,
+            set_auto_approve_rules,
             list_approvals,
             list_memories,
             add_memory,
@@ -355,6 +367,7 @@ mod tests {
     use crate::db;
     use crate::engine::Engine;
     use rusqlite::Connection;
+    use serde_json::json;
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -745,6 +758,72 @@ mod tests {
             .import_memories_md(&serde_json::json!({"path": dir.join("nope.md").to_string_lossy()}))
             .is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_approve_rules_match_command_prefix_and_reject_danger() {
+        let _g = serial();
+        let (eng, _dir) = mem_engine();
+        assert!(eng
+            .set_auto_approve_rules(&json!({"rules": "sudo ls"}))
+            .is_err());
+        assert!(eng
+            .set_auto_approve_rules(&json!({"rules": "rm -rf /tmp/x"}))
+            .is_err());
+        let r = eng
+            .set_auto_approve_rules(&json!({"rules": "cargo test\n# 注释\npnpm build\ncargo test"}))
+            .unwrap();
+        assert_eq!(r["count"], 2);
+        {
+            let c = eng.db.lock().unwrap();
+            assert_eq!(
+                crate::engine::auto_approve_rule_hit(
+                    &c,
+                    "command",
+                    &json!({"command": "cargo test --lib"})
+                ),
+                Some("cargo test".to_string())
+            );
+            assert_eq!(
+                crate::engine::auto_approve_rule_hit(
+                    &c,
+                    "command",
+                    &json!({"command": ["pnpm", "build"]})
+                ),
+                Some("pnpm build".to_string())
+            );
+            assert_eq!(
+                crate::engine::auto_approve_rule_hit(
+                    &c,
+                    "command",
+                    &json!({"command": "cargo testify"})
+                ),
+                None
+            );
+            assert_eq!(
+                crate::engine::auto_approve_rule_hit(
+                    &c,
+                    "command",
+                    &json!({"item": {"command": "cargo test; ls"}})
+                ),
+                Some("cargo test".to_string())
+            );
+            assert_eq!(
+                crate::engine::auto_approve_rule_hit(
+                    &c,
+                    "file_change",
+                    &json!({"command": "cargo test"})
+                ),
+                None
+            );
+        }
+        let cleared = eng.set_auto_approve_rules(&json!({"rules": ""})).unwrap();
+        assert_eq!(cleared["count"], 0);
+        let c = eng.db.lock().unwrap();
+        assert_eq!(
+            crate::engine::auto_approve_rule_hit(&c, "command", &json!({"command": "cargo test"})),
+            None
+        );
     }
 
     #[test]

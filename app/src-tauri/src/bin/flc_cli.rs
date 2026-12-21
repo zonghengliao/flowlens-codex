@@ -131,6 +131,16 @@ fn main() {
             .map(|_| json!({"ok": true}))
             .map_err(|e| format!("错误: {e}")),
         "backup-db" => eng.backup_db().map_err(|e| format!("错误: {e}")),
+        "export-task" => eng
+            .export_task_md(&arg(&args, "--id").unwrap_or_default())
+            .map_err(|e| format!("错误: {e}")),
+        "backups" => Ok(eng.list_backups()),
+        "auto-approve-rules" => match arg(&args, "--rules") {
+            Some(r) => eng
+                .set_auto_approve_rules(&json!({"rules": r.replace("\\n", "\n")}))
+                .map_err(|e| format!("错误: {e}")),
+            None => Ok(eng.list_auto_approve_rules()),
+        },
         "reopen" => eng
             .reopen_task(&arg(&args, "--id").unwrap_or_default())
             .map(|_| json!({"ok": true}))

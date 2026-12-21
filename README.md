@@ -39,7 +39,15 @@
 
 右侧任务抽屉：概览 / 运行 / 事件 / 交接包 / 审批五页签，交接包可一键「存为记忆候选」；任务可编辑（标题/简报/验收/验证命令/角色，运行中需先中断）、复制为新任务、软删除（连同子任务，运行中拒绝）。
 
-设置页提供「立即备份数据库」：`VACUUM INTO` 生成一致快照到数据目录 `backups/flowlens-codex-<时间戳>.db`，自动只保留最近 10 份。
+设置页提供「立即备份数据库」：`VACUUM INTO` 生成一致快照到数据目录 `backups/flowlens-codex-<时间戳>.db`（启动时若距上次备份超过 20 小时也会自动备一份），自动只保留最近 10 份，并在设置页列出最近备份。
+
+**审批自动放行**：设置页可配命令前缀白名单（每行一条，如 `cargo test`、`pnpm build`）。任务运行中请求审批的命令命中规则时引擎直接接受并记事件与审计，不弹审批横幅；只对「命令执行」类生效，含删除目录 / 提权 / 管道执行等危险片段的规则拒绝保存。
+
+**任务导出**：任务抽屉「导出 .md」把任务（简报、验收、运行记录、交接包、最近事件）导成 Markdown 到数据目录 `exports/`。
+
+**记忆库搜索**：记忆页可按标题/内容关键字过滤。
+
+**快捷键**：`⌘/Ctrl+N` 新建任务，`⌘/Ctrl+K` 跳到看板并聚焦搜索框，`Esc` 关弹窗。
 
 ## 架构
 
@@ -94,6 +102,10 @@ flc review --id <tsk> --note "打回原因"    # 打回必须写原因
 flc task-update --id <tsk> --title "…" --spec "…" --verify "…" --acceptance "a|b"
 flc task-delete --id <tsk>                # 软删（含子任务），运行中拒绝
 flc backup-db                             # 备份数据库到 <data>/backups/
+flc backups                               # 列出最近的备份
+flc export-task --id <tsk>                # 导出任务为 Markdown 到 <data>/exports/
+flc auto-approve-rules                    # 查看审批自动放行规则
+flc auto-approve-rules --rules "cargo test\npnpm build"   # 设置规则（\n 分行）
 flc reopen --id <tsk>                     # 已取消任务移回待办
 flc memories --project <prj>              # 记忆（--status candidate|active）
 ```

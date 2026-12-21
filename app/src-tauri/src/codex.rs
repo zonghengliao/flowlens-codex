@@ -510,6 +510,70 @@ fn handle_approval_request(inner: &Arc<SessionInner>, rpc_id: Value, method: &st
         "other"
     };
     let risk = if kind == "command" { "high" } else { "mid" };
+    // 自动放行规则：命中命令前缀白名单直接接受，记审计与事件，不打断用户
+    if kind == "command" {
+        let hit = inner
+            .db
+            .lock()
+            .ok()
+            .and_then(|c| crate::engine::auto_approve_rule_hit(&c, kind, &params));
+        if let Some(rule) = hit {
+            if let Ok(c) = inner.db.lock() {
+                let _ = c.execute(
+                    "INSERT INTO approvals(id, task_id, run_id, rpc_id, kind, request_json, risk, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    params![
+                        approval_id,
+                        inner.task_id,
+                        inner.run_id,
+                        rpc_id.as_i64(),
+                        kind,
+                        params.to_string(),
+                        risk,
+                        "allowed_once",
+                        now()
+                    ],
+                );
+                let _ = c.execute(
+                    "UPDATE approvals SET decided_by='auto', decided_at=?, note=? WHERE id=?",
+                    params![now(), format!("自动放行规则：{rule}"), approval_id],
+                );
+                db::event(
+                    &c,
+                    Some(&inner.task_id),
+                    Some(&inner.run_id),
+                    "approval",
+                    "agent",
+                    json!({"approval_id": approval_id, "method": method, "kind": kind, "request": params, "auto": true, "rule": rule}),
+                );
+                db::event(
+                    &c,
+                    Some(&inner.task_id),
+                    Some(&inner.run_id),
+                    "approval_decision",
+                    "auto",
+                    json!({"approval_id": approval_id, "decision": "accept", "method": method, "rule": rule}),
+                );
+                db::audit(
+                    &c,
+                    "auto",
+                    "auto_approve",
+                    &approval_id,
+                    json!({"rule": rule, "command": crate::engine::approval_command(&params), "method": method}),
+                );
+            }
+            if let Some(n) = rpc_id.as_u64() {
+                write_raw(
+                    inner,
+                    json!({"jsonrpc":"2.0","id":n,"result":{"decision":"accept"}}),
+                );
+            }
+            emit(
+                &inner.app,
+                json!({"type":"approval_done","run_id":inner.run_id,"task_id":inner.task_id,"approval_id":approval_id,"decision":"accept","auto":true}),
+            );
+            return;
+        }
+    }
     let (tx, rx) = mpsc::channel::<String>();
     inner
         .approvals

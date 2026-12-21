@@ -53,7 +53,7 @@ const NAV = [
 const S = {
   boot: null, projects: [], projectId: null, roles: [], page: 'overview',
   tasks: [], approvals: [], memories: [], activity: [], runs: [],
-  memFilter: 'candidate',
+  memFilter: 'candidate', memQ: '', boardQ: '', boardRole: '',
   drawerId: null, drawerTab: 'overview', detail: null,
   activeDetail: null, live: { runId: null, text: '' },
   modal: null, loading: false, tickBusy: false,
@@ -713,7 +713,8 @@ function renderMemory() {
   if (!S.projects.length) return renderOnboard();
   const counts = { candidate: 0, active: 0, rejected: 0, expired: 0 };
   for (const m of S.memories) counts[m.status] = (counts[m.status] || 0) + 1;
-  const list = S.memories.filter((m) => S.memFilter === 'all' || m.status === S.memFilter);
+  const mq = (S.memQ || '').trim().toLowerCase();
+  const list = S.memories.filter((m) => (S.memFilter === 'all' || m.status === S.memFilter) && (!mq || ((m.title || '') + ' ' + (m.content || '')).toLowerCase().includes(mq)));
   const filters = [['candidate', `候选 ${counts.candidate || 0}`], ['active', `生效中 ${counts.active || 0}`], ['all', `全部 ${S.memories.length}`], ['rejected', `已拒绝 ${counts.rejected || 0}`]];
   const cards = list.map((m) => {
     const acts = m.status === 'candidate'
@@ -732,7 +733,7 @@ function renderMemory() {
   return `<div class="page">
     <div class="page-head"><div><h1 class="page-title">记忆<span class="grad">库</span></h1><div class="page-sub">先进候选，人工审校后生效；生效记忆会在派发任务时装入上下文包</div></div>
     <div class="head-actions"><button class="btn ghost" data-act="import-memory-md">${IC.file || IC.plus} 导入 Markdown</button><button class="btn primary" data-act="new-memory">${IC.plus} 新记忆</button></div></div>
-    <div class="filter-row">${filters.map(([k, l]) => `<button class="fchip ${S.memFilter === k ? 'on' : ''}" data-act="mem-filter" data-f="${k}">${l}</button>`).join('')}</div>
+    <div class="filter-row"><input id="memSearch" class="inp board-search" placeholder="搜索记忆标题 / 内容…" value="${esc(S.memQ || '')}" />${filters.map(([k, l]) => `<button class="fchip ${S.memFilter === k ? 'on' : ''}" data-act="mem-filter" data-f="${k}">${l}</button>`).join('')}</div>
     <div class="cards">${cards}</div>
   </div>`;
 }
@@ -812,6 +813,7 @@ function renderDrawer() {
   if (st === 'cancelled') acts += `<button class="btn primary sm" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button><button class="btn ghost sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
   if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
+  acts += `<button class="btn ghost sm" data-act="export-task" data-id="${esc(t.id)}">${IC.file || IC.download || ''} 导出 .md</button>`;
   if (st !== 'running') acts += `<button class="btn ghost sm" data-act="edit-task" data-id="${esc(t.id)}">${IC.edit || ''} 编辑</button>`;
   acts += `<button class="btn ghost sm" data-act="clone-task" data-id="${esc(t.id)}">复制</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
@@ -1157,6 +1159,23 @@ async function act(name, el, ev) {
       break;
     }
     case 'board-role': S.boardRole = el.dataset.role || ''; renderMain(); break;
+    case 'save-auto-approve': {
+      const ta = document.querySelector('textarea[name="auto_approve_rules"]');
+      try {
+        const r = await inv('set_auto_approve_rules', { rules: ta ? ta.value : '' });
+        toast(`已保存 ${r.count} 条自动放行规则`, 'ok');
+        S.settings = await inv('settings_info');
+        renderMain();
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'export-task': {
+      try {
+        const r = await inv('export_task_md', { task_id: id });
+        toast(`已导出 ${fmtBytes(r.size)} → ${r.path}`, 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
     case 'backup-db': {
       try {
         const r = await inv('backup_db');
@@ -1489,12 +1508,23 @@ function renderSettings() {
           ${metaitem('程序所在目录', st.app_dir)}
           ${metaitem('版本', `v${st.version} · WIP 上限 ${st.wip_limit}`)}
         </div>
+        <div class="set-desc" style="margin-top:12px">备份策略：点按钮立即备份；此外应用启动时若距上次备份超过 20 小时会自动备一份。快照写到数据目录 <code>backups/</code>，只保留最近 10 份。</div>
+        ${(st.backups || []).length ? `<div class="bk-list">${(st.backups || []).slice(0, 5).map((b) => `<div class="bk-row"><span class="mono">${esc(b.name)}</span><span>${fmtBytes(b.size)}</span><span>${esc(relTimeStable(b.mtime))}</span></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有备份文件。</div>'}
         <div class="set-foot">
           <button type="button" class="btn sm" data-act="open-path" data-kind="config">${IC.folder} 配置目录</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="worktrees">${IC.folder} worktrees</button>
           <button type="button" class="btn sm primary" data-act="backup-db">立即备份数据库</button>
+          <button type="button" class="btn sm" data-act="open-path" data-kind="backups">${IC.folder} 备份目录</button>
+          <button type="button" class="btn sm" data-act="open-path" data-kind="exports">${IC.folder} 导出目录</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="app">${IC.folder} 程序目录</button>
         </div>
+      </div>
+
+      <div class="set-card">
+        <h3>审批自动放行</h3>
+        <div class="set-desc">每行一条命令前缀。任务运行中请求审批的命令只要以某条规则开头（后缀为空白、<code>;</code>、<code>|</code>、<code>&amp;</code> 或 <code>(</code>），引擎就会自动接受并记事件与审计，不再弹审批横幅；不命中的仍照常人工确认。只对「命令执行」类审批生效，含删除/提权/强推等危险片段的规则会被拒绝保存。</div>
+        <div class="field"><label>规则列表 <span class="hint">例如：cargo test / pnpm build / git status</span></label><textarea class="inp mono" name="auto_approve_rules" rows="4" placeholder="cargo test&#10;cargo fmt&#10;pnpm build">${esc(st.auto_approve_rules || '')}</textarea></div>
+        <div class="set-foot"><span class="grow"></span><button type="button" class="btn primary" data-act="save-auto-approve">保存放行规则</button></div>
       </div>
 
       <div class="set-card">
@@ -1549,12 +1579,30 @@ function bind() {
       const el2 = document.getElementById('boardSearch');
       if (el2) { el2.focus(); el2.setSelectionRange(pos, pos); }
     }
+    if (e.target && e.target.id === 'memSearch') {
+      const pos = e.target.selectionStart;
+      S.memQ = e.target.value;
+      renderMain();
+      const el2 = document.getElementById('memSearch');
+      if (el2) { el2.focus(); el2.setSelectionRange(pos, pos); }
+    }
   });
   document.addEventListener('keydown', (e) => {
     if (e.target && e.target.id === 'chatInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       if (!S.chat.busy) sendChat();
       return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+      const k = (e.key || '').toLowerCase();
+      const typing = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable);
+      if (k === 'n' && !typing && S.projects.length && !S.modal) { e.preventDefault(); openTaskModal(); return; }
+      if (k === 'k' && !typing) {
+        e.preventDefault();
+        S.page = 'board';
+        tick().then(() => { const el = document.getElementById('boardSearch'); if (el) { el.focus(); el.select(); } });
+        return;
+      }
     }
     if (e.key === 'Escape') {
       const mw = document.getElementById('modalWrap');
