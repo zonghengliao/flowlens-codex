@@ -202,7 +202,7 @@ async function shot(name) {
     }
     return {
       overflowX: de.scrollWidth - window.innerWidth,
-      bg: getComputedStyle(document.body).backgroundColor,
+      bg: getComputedStyle(de).backgroundColor + ' · ' + de.getAttribute('data-theme'),
       font: getComputedStyle(document.body).fontFamily.slice(0, 40),
       bad: bad.slice(0, 6),
       nodes: document.querySelectorAll('body *').length,
@@ -233,6 +233,32 @@ try {
   await shot('01-overview');
   report.push('指挥中心 ✓');
 
+  // 精修体检：胶囊导航不裁切不重叠、浮雕阴影生效、环形图/柱状图有数据、时钟在走、主题按钮在
+  const polish = await page.evaluate(() => {
+    const out = {};
+    const nav = document.getElementById('nav');
+    out.navCut = nav ? nav.scrollWidth - nav.clientWidth : -1;
+    const brand = document.querySelector('.brand')?.getBoundingClientRect();
+    const navR = nav?.getBoundingClientRect();
+    const tr = document.getElementById('topRight')?.getBoundingClientRect();
+    out.titleOverlap = !!(brand && navR && tr && (brand.right > navR.left + 1 || navR.right > tr.left + 1));
+    const glass = document.querySelector('.glass');
+    out.shadow = glass ? getComputedStyle(glass).boxShadow !== 'none' : false;
+    out.stats = document.querySelectorAll('.stats .stat').length;
+    out.dseg = document.querySelectorAll('.donut-svg .dseg').length;
+    out.wbars = document.querySelectorAll('.wbars .wbar').length;
+    out.clock = (document.getElementById('heroTime')?.textContent || '').trim().length === 5;
+    out.themeBtn = !!document.querySelector('[data-act="theme"]');
+    out.pagination = nav ? nav.querySelectorAll('.nav-item').length : 0;
+    return out;
+  });
+  if (polish.navCut > 2 || polish.titleOverlap || !polish.shadow || polish.stats !== 4 || polish.wbars !== 7 || !polish.clock || !polish.themeBtn || polish.pagination !== 9) {
+    failed = true;
+    report.push('精修体检 × ' + JSON.stringify(polish));
+  } else {
+    report.push(`精修体检 ✓（导航 9 项不裁切/不重叠 · 浮雕生效 · 环形段 ${polish.dseg} · 柱 ${polish.wbars} · 时钟在走）`);
+  }
+
   // 闪烁回归：静置 7 秒（≥3 个 2.2s 刷新周期），#main 不应被整块重建
   const churn = await page.evaluate(async () => {
     const el = document.getElementById('main');
@@ -260,6 +286,38 @@ try {
   const pcards = await page.locator('.pcard').count();
   await shot('01b-projects');
   report.push(`项目管理 ✓（${pcards} 个项目卡）`);
+  const pcheck = await page.evaluate(() => ({
+    pcard: document.querySelectorAll('.pcard').length,
+    thumb: document.querySelectorAll('.pcard .pthumb svg.part').length,
+    strip: document.querySelectorAll('.stats .stat').length,
+  }));
+  if (pcheck.pcard < 1 || pcheck.thumb !== pcheck.pcard || pcheck.strip !== 4) {
+    failed = true;
+    report.push('项目卡体检 × ' + JSON.stringify(pcheck));
+  } else {
+    report.push(`项目卡体检 ✓（${pcheck.pcard} 张渐变封面 + 4 格统计条）`);
+  }
+  const pvisual = await page.evaluate(() => {
+    const th = document.querySelector('.pcard .pthumb');
+    const cs = th ? getComputedStyle(th) : null;
+    const bar = document.querySelector('.pcard .pbar i');
+    const sec = document.querySelector('.page-sub');
+    const bg = getComputedStyle(document.documentElement).backgroundColor;
+    return {
+      thumbBg: cs ? cs.backgroundImage.slice(0, 28) : '',
+      thumbRadius: cs ? cs.borderTopLeftRadius : '',
+      thumbStroke: th ? getComputedStyle(th.querySelector('svg.part')).stroke : '',
+      barW: bar ? bar.getBoundingClientRect().width : -1,
+      secColor: sec ? getComputedStyle(sec).color : '',
+      bg,
+    };
+  });
+  if (!pvisual.thumbBg.includes('gradient') || pvisual.thumbStroke === 'none' || pvisual.barW < 0) {
+    failed = true;
+    report.push('项目卡视觉 × ' + JSON.stringify(pvisual));
+  } else {
+    report.push(`项目卡视觉 ✓（封面渐变 ${pvisual.thumbBg}… · 线稿 stroke=${pvisual.thumbStroke} · 进度条宽 ${Math.round(pvisual.barW)}px）`);
+  }
   // 编辑弹窗：打开 + 保存（改描述再加回原值），验证 update_project 走通
   const ep = page.locator('[data-act="edit-project"]').first();
   if (await ep.count()) {
@@ -391,6 +449,52 @@ try {
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
   }
+
+  // 11) 双主题：切暗 → 截图 + 体检 → 刷新验证持久化 → 切回亮色
+  await gotoPage('overview');
+  await page.waitForTimeout(700);
+  const lightBg = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
+  await page.click('[data-act="theme"]');
+  await page.waitForTimeout(800);
+  const darkState = await page.evaluate(() => ({
+    t: document.documentElement.getAttribute('data-theme'),
+    stored: localStorage.getItem('flc.theme'),
+    ink: getComputedStyle(document.body).color,
+    bg: getComputedStyle(document.documentElement).backgroundColor,
+  }));
+  await shot('11-overview-dark');
+  await gotoPage('projects');
+  await page.waitForTimeout(600);
+  await shot('11b-projects-dark');
+  await gotoPage('board');
+  await page.waitForTimeout(600);
+  await shot('11c-board-dark');
+  await gotoPage('chat');
+  await page.waitForTimeout(600);
+  await shot('11d-chat-dark');
+  // 刷新：主题应保持暗色（不闪回亮色）
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#nav .nav-item', { timeout: 15000 });
+  await page.waitForTimeout(800);
+  const persisted = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+  if (darkState.t !== 'dark' || darkState.stored !== 'dark' || persisted !== 'dark') {
+    failed = true;
+    report.push(`主题切换 ×（切后=${darkState.t} 存=${darkState.stored} 刷新后=${persisted}）`);
+  } else {
+    report.push(`双主题 ✓（亮 ${lightBg} → 暗 ${darkState.bg}，刷新后保持暗色）`);
+  }
+  await shot('11e-overview-dark-reload');
+  // 切回亮色并确认
+  await page.click('[data-act="theme"]');
+  await page.waitForTimeout(700);
+  const backLight = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+  if (backLight !== 'light') { failed = true; report.push('切回亮色 ×'); }
+  await shot('12-overview-light');
+  await gotoPage('projects');
+  await page.waitForTimeout(600);
+  await shot('12b-projects-light');
+  await gotoPage('overview');
+  await page.waitForTimeout(500);
 } catch (e) {
   failed = true;
   report.push('失败：' + (e.message || e));

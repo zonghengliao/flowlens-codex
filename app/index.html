@@ -1,38 +1,48 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>FlowLens Codex</title>
+    <script>
+      // 首屏前确定主题，避免亮暗闪一下
+      (function () {
+        var t = null;
+        try { t = localStorage.getItem('flc.theme'); } catch (e) {}
+        if (t !== 'dark' && t !== 'light') {
+          t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.setAttribute('data-theme', t);
+      })();
+    </script>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
+    <div class="bg-glow" aria-hidden="true"><i></i><i></i><i></i></div>
     <div id="app">
       <header class="titlebar" data-tauri-drag-region>
         <div class="brand" data-tauri-drag-region>
           <span class="logo">
             <svg viewBox="0 0 44 44" aria-hidden="true">
-              <rect x="2" y="2" width="40" height="40" rx="10" fill="#1E1B16" />
-              <path d="M13 15.5h18M13 22h18M13 28.5h11" stroke="#F6F3EB" stroke-width="2.4" stroke-linecap="round" opacity="0.92" />
-              <circle cx="31.5" cy="28.5" r="3.2" fill="#B4472D" />
+              <rect class="lg-bg" x="2" y="2" width="40" height="40" rx="13" />
+              <path class="lg-fg" d="M13 15.5h18M13 22h18M13 28.5h11" />
+              <circle class="lg-dot" cx="31.5" cy="28.5" r="3.2" />
             </svg>
           </span>
           <span class="brand-text">FlowLens</span>
           <span class="brand-sep"></span>
           <span class="brand-text dim">Codex</span>
         </div>
-        <span class="tb-div" data-tauri-drag-region></span>
-        <div class="proj-switch" id="projSwitch" data-tauri-drag-region></div>
+        <nav class="nav-pill" id="nav" data-tauri-drag-region></nav>
         <div class="top-right" id="topRight"></div>
       </header>
 
-      <div class="shell">
-        <aside class="side">
-          <nav id="nav"></nav>
-          <div class="side-foot" id="sideFoot"></div>
-        </aside>
-        <main id="main"></main>
+      <div class="ctxbar">
+        <div class="proj-switch" id="projSwitch"></div>
+        <div class="side-foot" id="sideFoot"></div>
       </div>
+
+      <main id="main"></main>
 
       <div id="drawerWrap"></div>
       <div id="modalWrap"></div>

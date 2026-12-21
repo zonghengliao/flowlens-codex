@@ -45,13 +45,13 @@ export function clockTime(tsSec) {
 }
 
 export const STATUS = {
-  todo: { label: '待办', color: '#94a3b8', col: 'todo' },
-  ready: { label: '就绪', color: '#38bdf8', col: 'todo' },
-  running: { label: '运行中', color: '#22d3ee', col: 'running' },
-  review: { label: '待验收', color: '#fbbf24', col: 'review' },
-  done: { label: '已完成', color: '#a3e635', col: 'done' },
-  blocked: { label: '阻塞', color: '#fb7185', col: 'blocked' },
-  cancelled: { label: '已取消', color: '#64748b', col: 'done' },
+  todo: { label: '待办', color: '#8e98a8', col: 'todo' },
+  ready: { label: '就绪', color: '#7c8bb8', col: 'todo' },
+  running: { label: '运行中', color: '#6d7dd8', col: 'running' },
+  review: { label: '待验收', color: '#c1904a', col: 'review' },
+  done: { label: '已完成', color: '#4a997a', col: 'done' },
+  blocked: { label: '阻塞', color: '#c2595d', col: 'blocked' },
+  cancelled: { label: '已取消', color: '#9aa0aa', col: 'done' },
 };
 
 export const RUN_STATUS = {

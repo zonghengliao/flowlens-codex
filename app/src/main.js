@@ -33,17 +33,20 @@ const IC = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.4h6a1.5 1.5 0 0 0 1.5-1.4l1-12.5"/><path d="M10 11v6M14 11v6"/></svg>',
   chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-9.5L6 20v-3.5H4A1.5 1.5 0 0 1 2.5 15V7A1.5 1.5 0 0 1 4 5.5z"/><path d="M7.5 9.8h9M7.5 12.8h5.5"/></svg>',
   settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.9 1.9M16.6 16.6l1.9 1.9M18.5 5.5l-1.9 1.9M7.4 16.6l-1.9 1.9"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.3M12 19.1v2.3M2.6 12h2.3M19.1 12h2.3M5.3 5.3l1.7 1.7M17 17l1.7 1.7M18.7 5.3L17 7M7 17l-1.7 1.7"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 14.7A8.6 8.6 0 1 1 9.3 3.6a6.9 6.9 0 0 0 11.1 11.1z"/></svg>',
 };
 
+// 导航用短标签（对齐参考稿的胶囊导航），页面里的大标题保留完整名称
 const NAV = [
-  { id: 'overview', label: '指挥中心', icon: IC.overview },
-  { id: 'chat', label: '需求对话', icon: IC.chat },
-  { id: 'projects', label: '项目管理', icon: IC.folder },
-  { id: 'board', label: '任务看板', icon: IC.board },
-  { id: 'approvals', label: '审批收件箱', icon: IC.approvals, badge: 'approvals' },
-  { id: 'memory', label: '记忆库', icon: IC.memory, badge: 'memories' },
-  { id: 'roles', label: '角色团队', icon: IC.roles },
-  { id: 'activity', label: '活动审计', icon: IC.activity },
+  { id: 'overview', label: '总览', icon: IC.overview },
+  { id: 'chat', label: '对话', icon: IC.chat },
+  { id: 'projects', label: '项目', icon: IC.folder },
+  { id: 'board', label: '看板', icon: IC.board },
+  { id: 'approvals', label: '审批', icon: IC.approvals, badge: 'approvals' },
+  { id: 'memory', label: '记忆', icon: IC.memory, badge: 'memories' },
+  { id: 'roles', label: '角色', icon: IC.roles },
+  { id: 'activity', label: '活动', icon: IC.activity },
   { id: 'settings', label: '设置', icon: IC.settings, sep: true },
 ];
 
@@ -85,7 +88,18 @@ function project() { return S.projects.find((p) => p.id === S.projectId) || null
 
 function statusPill(st) {
   const m = STATUS[st] || STATUS.todo;
-  return `<span class="chip" style="color:${m.color};border-color:${m.color}55;background:${m.color}14">${esc(m.label)}</span>`;
+  const k = STATUS[st] ? st : 'todo';
+  return `<span class="chip st-${esc(k)}">${esc(m.label)}</span>`;
+}
+
+// ---------- 主题（亮 / 暗 · 写入 localStorage，首屏由 index.html 内联脚本预置） ----------
+const THEME_KEY = 'flc.theme';
+function getTheme() { return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'; }
+function setTheme(t, persist = true) {
+  const v = t === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', v);
+  if (persist) { try { localStorage.setItem(THEME_KEY, v); } catch (e) {} }
+  renderChrome();
 }
 
 async function refreshBoot() {
@@ -103,7 +117,7 @@ async function refreshPageData() {
   if (S.page === 'projects') S.projects = await inv('list_projects');
   if (S.page === 'roles') S.roles = await inv('list_roles');
   if (S.page === 'activity') S.activity = await inv('recent_activity', { limit: 100 });
-  if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 16 });
+  if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 100 });
   if (S.page === 'board') {
     // 看板只依赖 tasks
   }
@@ -128,7 +142,7 @@ async function tick(force = false) {
     renderMain();
     if (S.page === 'overview') updateElapsed();
     if (S.drawerId) renderDrawer();
-    if (S.page === 'overview') updateLiveFeed();
+    if (S.page === 'overview') { updateClock(); updateLiveFeed(); }
   } catch (e) {
     console.error(e);
   } finally {
@@ -142,13 +156,15 @@ function renderChrome() {
   const p = project();
   const ps = document.getElementById('projSwitch');
   if (S.projects.length === 0) {
-    setHtml(ps, `<div class="proj-pill"><span class="dot bad"></span><span>尚未登记项目</span></div>`);
+    setHtml(ps, `<div class="proj-pill"><span class="dot bad"></span><span>尚未登记项目</span><button class="add-proj" data-act="new-project" title="新建项目">${IC.plus}</button></div>`);
   } else {
     const opts = S.projects.map((x) => `<option value="${esc(x.id)}" ${x.id === S.projectId ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
-    setHtml(ps, `<div class="proj-pill" title="${esc(p ? p.repo_path : '')}"><span class="dot ${p && p.repo_ok ? '' : 'bad'}"></span><select id="projSelect">${opts}</select><span class="path">${esc(p ? p.repo_path : '')}</span></div>`);
+    setHtml(ps, `<div class="proj-pill" title="${esc(p ? p.repo_path : '')}"><span class="dot ${p && p.repo_ok ? '' : 'bad'}"></span><select id="projSelect">${opts}</select><span class="path">${esc(p ? p.repo_path : '')}</span><button class="add-proj" data-act="new-project" title="新建项目">${IC.plus}</button></div>`);
   }
+  const dark = getTheme() === 'dark';
   setHtml('topRight', `
     <span class="ver-chip" title="Codex 引擎版本">codex ${esc(S.boot?.codex_version || '…')}</span>
+    <button class="ibtn" data-act="theme" title="${dark ? '切到亮色主题' : '切到暗色主题'}" aria-label="切换主题">${dark ? IC.sun : IC.moon}</button>
     <button class="ibtn" data-act="refresh" title="刷新">${IC.refresh}</button>`);
 
   const b = S.boot || { counts: {}, pending_approvals: 0, pending_memories: 0 };
@@ -163,7 +179,7 @@ function renderChrome() {
   setHtml('sideFoot', `
     <div><span class="live-dot ${run ? 'on' : ''}"></span>${run ? '引擎运行中' : '引擎待命'}</div>
     <div>WIP 上限 <b>${b.wip_limit ?? 1}</b> · 自动派发 <b>${b.auto_dispatch ? '开' : '关'}</b></div>
-    <div title="数据目录：${esc(b.data_dir || '')}">数据 <b>${esc(b.data_dir || '')}</b></div>`);
+    <div class="sf-path" title="数据目录：${esc(b.data_dir || '')}">数据 <b>${esc(b.data_dir || '')}</b></div>`);
 }
 
 // ---------- 页面分发 ----------
@@ -218,6 +234,98 @@ function renderOnboard() {
   </div>`;
 }
 
+function hashStr(s) {
+  let h = 0;
+  const str = String(s || '');
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+
+function doneRatio(tasks) {
+  const list = tasks || [];
+  const total = list.length;
+  const done = list.filter((t) => t.status === 'done').length;
+  return { total, done, pct: total ? Math.round((done / total) * 100) : 0 };
+}
+
+const DONUT_GROUPS = [
+  { k: 'running', label: '运行中' },
+  { k: 'review', label: '待验收' },
+  { k: 'done', label: '已完成' },
+  { k: 'todo', label: '待办 / 就绪' },
+  { k: 'blocked', label: '阻塞' },
+];
+
+function donutGroups(tasks) {
+  const g = { running: 0, review: 0, done: 0, todo: 0, blocked: 0 };
+  for (const t of (tasks || [])) {
+    if (t.status === 'running') g.running++;
+    else if (t.status === 'review') g.review++;
+    else if (t.status === 'done') g.done++;
+    else if (t.status === 'blocked') g.blocked++;
+    else if (t.status === 'todo' || t.status === 'ready') g.todo++;
+  }
+  return DONUT_GROUPS.map((x) => ({ ...x, n: g[x.k] }));
+}
+
+function donutSvg(groups, total) {
+  const size = 132, sw = 14, r = (size - sw) / 2, c = 2 * Math.PI * r;
+  const live = groups.filter((g) => g.n > 0);
+  const gap = live.length > 1 ? 5 : 0;
+  let acc = 0;
+  const segs = live.map((g) => {
+    const frac = g.n / total;
+    const len = Math.max(frac * c - gap, 1.5);
+    const off = -acc * c;
+    acc += frac;
+    return `<circle class="dseg d-${g.k}" cx="${size / 2}" cy="${size / 2}" r="${r}" stroke-dasharray="${len.toFixed(1)} ${(c - len).toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"/>`;
+  }).join('');
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}"><circle class="dtrack" cx="${size / 2}" cy="${size / 2}" r="${r}"/>${segs ? `<g transform="rotate(-90 ${size / 2} ${size / 2})">${segs}</g>` : ''}</svg>`;
+}
+
+// 近 7 天活动量柱状图：按本地日期把审计事件分桶，只画真实数据
+function weekBarsHtml(acts) {
+  const now = new Date();
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    days.push({ d, n: 0 });
+  }
+  const keyOf = (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  const idx = new Map(days.map((x, i) => [keyOf(x.d), i]));
+  for (const a of (acts || [])) {
+    if (!a.at) continue;
+    const i = idx.get(keyOf(new Date(a.at * 1000)));
+    if (i !== undefined) days[i].n++;
+  }
+  const max = Math.max(1, ...days.map((x) => x.n));
+  const wd = '日一二三四五六';
+  const total = days.reduce((s, x) => s + x.n, 0);
+  const bars = days.map((x, i) => {
+    const pct = Math.round((x.n / max) * 100);
+    const cls = `${x.n === max && x.n > 0 ? ' hot' : ''}${i === 6 ? ' today' : ''}`;
+    return `<div class="wbar${cls}" title="${x.d.getMonth() + 1}月${x.d.getDate()}日 · ${x.n} 条事件"><div class="n">${x.n || ''}</div><div class="btrack"><i style="height:${Math.max(pct, 5)}%"></i></div><div class="d">${wd[x.d.getDay()]}</div></div>`;
+  }).join('');
+  return `<div class="glass week-card">
+    <div class="card-head"><div class="card-title"><span class="dot"></span>近 7 天活动</div><span class="chip">${total} 条</span></div>
+    <div class="wbars">${bars}</div>
+    <div class="week-foot"><span>每天的事件条数</span><span>总计 <b>${total}</b></span></div>
+  </div>`;
+}
+
+// 大时钟：只写 textContent，不进定时重建的 HTML，避免每 2.2s 重写整页
+function updateClock() {
+  const t = document.getElementById('heroTime');
+  if (!t) return;
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  t.textContent = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  const sec = document.getElementById('heroSec');
+  if (sec) sec.textContent = `:${p(d.getSeconds())}`;
+  const dt = document.getElementById('heroDate');
+  if (dt) dt.textContent = `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日 · 星期${'日一二三四五六'[d.getDay()]}`;
+}
+
 function renderOverview() {
   if (!S.projects.length) return renderOnboard();
   const b = S.boot;
@@ -225,18 +333,55 @@ function renderOverview() {
   const ar = b.active_run;
   const counts = b.counts || {};
   const readyNext = (S.tasks || []).find((t) => t.status === 'ready') || (S.tasks || []).find((t) => t.status === 'todo');
+  const dr = doneRatio(S.tasks);
+  const groups = donutGroups(S.tasks);
+  const donutTotal = groups.reduce((a, g) => a + g.n, 0);
 
   const statsHtml = `
   <div class="stats">
-    <div class="glass stat c1"><div class="k">${IC.pulse} 运行中</div><div class="v">${counts.running || 0}<small>/ ${b.wip_limit ?? 1} WIP</small></div></div>
-    <div class="glass stat c2"><div class="k">${IC.checkcircle} 待验收</div><div class="v">${counts.review || 0}<small>个任务</small></div></div>
-    <div class="glass stat c3"><div class="k">${IC.check} 今日完成</div><div class="v">${b.done_today || 0}<small>个任务</small></div></div>
-    <div class="glass stat c4"><div class="k">${IC.brain} 候选记忆</div><div class="v">${b.pending_memories || 0}<small>待审校</small></div></div>
+    <div class="glass stat c1"><div class="v">${counts.running || 0}<small>/ ${b.wip_limit ?? 1} WIP</small></div><div class="k">${IC.pulse} 运行中</div></div>
+    <div class="glass stat c2"><div class="v">${counts.review || 0}<small>个任务</small></div><div class="k">${IC.checkcircle} 待验收</div></div>
+    <div class="glass stat c3"><div class="v">${b.done_today || 0}<small>个任务</small></div><div class="k">${IC.check} 今日完成</div></div>
+    <div class="glass stat c4"><div class="v">${b.pending_memories || 0}<small>待审校</small></div><div class="k">${IC.brain} 候选记忆</div></div>
+  </div>`;
+
+  const heroCard = `
+  <div class="glass hero-card">
+    <div class="hero-left">
+      <div class="eyebrow" id="heroDate"></div>
+      <div class="hero-time-row"><div class="hero-time" id="heroTime"></div><div class="hero-sec" id="heroSec"></div></div>
+      <div class="hero-meta">
+        <span class="chip ${ar ? 'cyan' : 'lime'}">${ar ? '引擎运行中' : '引擎待命'}</span>
+        <span class="chip">WIP ${counts.running || 0}/${b.wip_limit ?? 1}</span>
+        <span class="chip">自动派发 ${b.auto_dispatch ? '开' : '关'}</span>
+      </div>
+    </div>
+    <div class="hero-proj">
+      <div class="hp-top"><span class="chip cyan">当前项目</span><span class="hp-path">${esc(p?.repo_path || '')}</span></div>
+      <div class="hp-name">${esc(p?.name || '—')}</div>
+      <div class="pbar"><i style="width:${dr.pct}%"></i></div>
+      <div class="hp-foot"><span>已完成 <b>${dr.done}</b> / ${dr.total}</span><b>${dr.pct}%</b></div>
+    </div>
+  </div>`;
+
+  const donutCard = `
+  <div class="glass donut-card">
+    <div class="card-head"><div class="card-title"><span class="dot"></span>任务分布</div><span class="chip">共 ${donutTotal} 个</span></div>
+    <div class="donut-wrap">
+      <div class="donut-svg">${donutSvg(groups, donutTotal)}<div class="donut-center"><b>${donutTotal}</b><span>任务</span></div></div>
+      <div class="dlegend">
+        ${groups.map((g) => `<div class="dl ${g.n ? '' : 'zero'}"><i class="k-${g.k}"></i><span>${g.label}</span><b>${g.n}</b></div>`).join('')}
+      </div>
+    </div>
   </div>`;
 
   let runHtml = '';
   if (ar) {
-    const live = S.live.runId === ar.id ? S.live.text : '';
+    const lastAgent = S.live.runId === ar.id ? S.live.text : (() => {
+      if (!S.activeDetail) return '';
+      const ev = (S.activeDetail.events || []).find((e) => e.kind === 'item' && e.payload?.type === 'agentMessage' && e.payload?.text);
+      return ev ? ev.payload.text : '';
+    })();
     runHtml = `
     <div class="run-info">
       <div class="run-title">${esc(ar.title || ar.task_id)}</div>
@@ -251,36 +396,28 @@ function renderOverview() {
         <div class="item"><div class="kk">输出 tokens</div><div class="vv">${fmtNum(ar.tokens_out)}</div></div>
         <div class="item"><div class="kk">缓存命中</div><div class="vv">${fmtNum(ar.tokens_cached)}</div></div>
       </div>
+    </div>
+    <div class="live-feed" id="liveFeed">${lastAgent ? esc(lastAgent.slice(-1400)) + '<span class="cursor"></span>' : '<span style="color:var(--muted)">等待引擎输出…</span>'}</div>
+    <div class="run-actions">
+      <button class="btn danger sm" data-act="interrupt" data-run="${esc(ar.id)}">${IC.stop} 中断运行</button>
+      <button class="btn ghost sm" data-act="open-task" data-id="${esc(ar.task_id)}">${IC.folder} 任务详情</button>
     </div>`;
   } else {
     runHtml = `
     <div class="run-info">
       <div class="run-title">引擎待命</div>
-      <div class="run-meta"><span class="chip lime">空闲</span><span class="chip">单并发调度中</span></div>
-      ${readyNext ? `<div class="idle-next"><div class="next-card"><span>下一个可派发：<b>${esc(readyNext.title)}</b></span><button class="btn primary sm" data-act="dispatch" data-id="${esc(readyNext.id)}">${IC.send} 派发</button></div></div>` : `<div class="page-sub" style="margin-top:12px">当前项目没有待派发的任务，去 <a href="#" data-act="nav" data-page="board">任务看板</a> 建一个。</div>`}
+      <div class="run-meta"><span class="chip lime">空闲</span><span class="chip">单并发调度中</span><span class="chip">WIP 上限 ${b.wip_limit ?? 1}</span></div>
+      ${readyNext ? `<div class="idle-next"><div class="next-card"><span>下一个可派发：<b>${esc(readyNext.title)}</b></span><button class="btn primary sm" data-act="dispatch" data-id="${esc(readyNext.id)}">${IC.send} 派发</button></div></div>` : `<div class="page-sub" style="margin-top:6px">当前项目没有待派发的任务，去 <a href="#" data-act="nav" data-page="board">任务看板</a> 建一个。</div>`}
     </div>`;
   }
 
-  const lastAgent = S.live.runId === (ar && ar.id) ? S.live.text : (() => {
-    if (!S.activeDetail) return '';
-    const ev = (S.activeDetail.events || []).find((e) => e.kind === 'item' && e.payload?.type === 'agentMessage' && e.payload?.text);
-    return ev ? ev.payload.text : '';
-  })();
-
   const runCard = `
   <div class="glass run-card">
-    <div class="card-head"><div class="card-title"><span class="dot" style="${ar ? '' : 'background:var(--line)'}"></span>${ar ? '当前运行' : '运行面板'}</div>${ar ? `<button class="btn sm ghost" data-act="open-task" data-id="${esc(ar.task_id)}">查看详情 →</button>` : ''}</div>
-    <div class="radar-row">
-      ${runHtml}
-    </div>
-    ${ar ? `<div class="live-feed" id="liveFeed">${lastAgent ? esc(lastAgent.slice(-1400)) + '<span class="cursor"></span>' : '<span style="color:var(--muted)">等待引擎输出…</span>'}</div>
-    <div class="run-actions">
-      <button class="btn danger sm" data-act="interrupt" data-run="${esc(ar.id)}">${IC.stop} 中断运行</button>
-      <button class="btn ghost sm" data-act="open-task" data-id="${esc(ar.task_id)}">${IC.folder} 任务详情</button>
-    </div>` : ''}
+    <div class="card-head"><div class="card-title"><span class="dot ${ar ? '' : 'off'}"></span>${ar ? '当前运行' : '运行面板'}</div>${ar ? `<button class="btn sm ghost" data-act="open-task" data-id="${esc(ar.task_id)}">查看详情 →</button>` : ''}</div>
+    ${runHtml}
   </div>`;
 
-  const acts = (S.activity || []).map((a) => {
+  const acts = (S.activity || []).slice(0, 16).map((a) => {
     const ic = KIND_ICON[a.kind] || '•';
     return `<div class="act" ${a.task_id ? `data-act="open-task" data-id="${esc(a.task_id)}"` : ''}>
       <div class="ic">${ic}</div>
@@ -289,7 +426,7 @@ function renderOverview() {
     </div>`;
   }).join('') || '<div class="empty">还没有活动记录</div>';
 
-  const actCard = `<div class="glass"><div class="card-head" style="padding:16px 18px 6px"><div class="card-title"><span class="dot" style="background:var(--ink-2)"></span>最近动态</div></div><div class="act-list">${acts}</div></div>`;
+  const actCard = `<div class="glass act-card"><div class="card-head"><div class="card-title"><span class="dot ok"></span>最近动态</div><button class="btn sm ghost" data-act="nav" data-page="activity">全部 →</button></div><div class="act-list">${acts}</div></div>`;
 
   return `
   <div class="page">
@@ -301,6 +438,7 @@ function renderOverview() {
         <button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button>
       </div>
     </div>
+    <div class="ov-hero">${heroCard}${donutCard}${weekBarsHtml(S.activity)}</div>
     ${statsHtml}
     <div class="ov-grid">${runCard}${actCard}</div>
   </div>`;
@@ -355,11 +493,11 @@ function renderBoard() {
   const sorted = sortTasksByTree(S.tasks);
   const cols = groupBoard(sorted);
   const defs = [
-    ['todo', '待办 / 就绪', '#3A5F8A'], ['running', '运行中', '#B4472D'], ['review', '待验收', '#A9752A'], ['done', '已完成', '#3E6A57'], ['blocked', '阻塞', '#B23A3A'],
+    ['todo', '待办 / 就绪'], ['running', '运行中'], ['review', '待验收'], ['done', '已完成'], ['blocked', '阻塞'],
   ];
-  const html = defs.map(([k, label, color]) => {
+  const html = defs.map(([k, label]) => {
     const items = cols[k] || [];
-    return `<div class="col"><div class="col-head"><span class="cdot" style="background:${color}"></span>${label}<span class="n">${items.length}</span></div>
+    return `<div class="col col-${k}"><div class="col-head"><span class="cdot"></span>${label}<span class="n">${items.length}</span></div>
       <div class="col-body">${items.map(taskCard).join('') || '<div class="col-empty">— 空 —</div>'}</div></div>`;
   }).join('');
   return `<div class="page" style="max-width:none">
@@ -378,7 +516,7 @@ function renderApprovals() {
   const pendHtml = pending.map((a) => {
     const summary = summarizeApproval(a.kind, a.request);
     const klabel = { command: '命令执行', file_change: '文件修改', network: '网络访问', other: '其他' }[a.kind] || a.kind;
-    return `<div class="appr">
+    return `<div class="appr pending">
       <div class="ah"><span class="chip amber">${IC.approvals} 待审批</span><span class="chip ${a.risk === 'high' ? 'red' : 'amber'}">${a.risk === 'high' ? '高风险' : '中风险'}</span><span class="chip">${klabel}</span><span class="t">${esc(a.task_title || a.task_id)}</span><span class="chip mono" style="margin-left:auto">${esc(a.id)}</span></div>
       <pre>${esc(summary)}</pre>
       <div class="aa">
@@ -403,46 +541,74 @@ function renderApprovals() {
 
 // ---------- 项目管理 ----------
 
+// 项目封面：低饱和渐变 + 几何线稿，按项目 id 稳定取一种
+function thumbSvg(v) {
+  const art = [
+    '<circle cx="118" cy="74" r="56"/><circle cx="118" cy="74" r="35"/><circle cx="118" cy="74" r="15"/>',
+    '<path d="M18 112L108 22M48 126L124 50M84 136L136 84M112 140L140 112"/>',
+    '<path d="M0 68c22-20 44-20 66 0s44 20 66 0 44-20 68 0"/><path d="M0 94c22-20 44-20 66 0s44 20 66 0 44-20 68 0"/>',
+    '<g class="filldot"><circle cx="36" cy="34" r="5"/><circle cx="78" cy="34" r="5"/><circle cx="120" cy="34" r="5"/><circle cx="162" cy="34" r="5"/><circle cx="36" cy="76" r="5"/><circle cx="78" cy="76" r="5"/><circle cx="120" cy="76" r="5"/><circle cx="162" cy="76" r="5"/><circle cx="36" cy="118" r="5"/><circle cx="78" cy="118" r="5"/><circle cx="120" cy="118" r="5"/><circle cx="162" cy="118" r="5"/></g>',
+    '<ellipse cx="110" cy="74" rx="62" ry="34"/><path d="M48 74h124M110 40v68"/>',
+    '<path d="M98 26l56 92H42z"/><circle cx="140" cy="44" r="17"/>',
+    '<path d="M0 34h200M0 62h200M0 90h200M0 118h200M38 0v140M88 0v140M138 0v140M180 0v140"/>',
+  ];
+  return `<svg class="part" viewBox="0 0 200 140" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">${art[v % art.length]}</svg>`;
+}
+
 function renderProjects() {
   const ps = S.projects || [];
+  const sum = (k) => ps.reduce((a, p) => a + (p[k] || 0), 0);
+  const strip = `<div class="stats">
+    <div class="glass stat c1"><div class="v">${ps.length}<small>个仓库</small></div><div class="k">${IC.folder} 项目总数</div></div>
+    <div class="glass stat c2"><div class="v">${sum('task_running')}<small>个运行中</small></div><div class="k">${IC.pulse} 在跑任务</div></div>
+    <div class="glass stat c3"><div class="v">${sum('task_done')}<small>个已完成</small></div><div class="k">${IC.check} 累计完成</div></div>
+    <div class="glass stat c4"><div class="v">${sum('task_review')}<small>个待验收</small></div><div class="k">${IC.checkcircle} 等待验收</div></div>
+  </div>`;
   const cards = ps.map((p) => {
     const cur = p.id === S.projectId;
     const conv = (p.conventions_md || '').trim();
-    return `<div class="pcard ${cur ? 'cur' : ''}">
-      <div class="phead">
-        <span class="porb">${IC.folder}</span>
-        <div class="pname"><b>${esc(p.name)}</b>${cur ? '<span class="chip cyan">当前项目</span>' : ''}<span class="chip ${p.repo_ok ? 'lime' : 'red'}">${p.repo_ok ? '仓库可用' : '仓库不可用'}</span></div>
+    const total = p.task_total || 0;
+    const done = p.task_done || 0;
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    const v = hashStr(p.id) % 7;
+    const last = p.last_activity_at ? `最近活动 ${relTimeStable(p.last_activity_at)}` : '还没有活动';
+    return `<div class="pcard glass ${cur ? 'cur' : ''}">
+      <div class="pthumb v${v}">${thumbSvg(v)}${cur ? '<span class="pcur">当前项目</span>' : ''}</div>
+      <div class="pbody">
+        <div class="prow1"><span class="pname">${esc(p.name)}</span><span class="chip ${p.repo_ok ? 'lime' : 'red'}">${p.repo_ok ? '仓库可用' : '仓库不可用'}</span></div>
+        <div class="pdesc">${esc(p.description || '（未填写描述）')}</div>
+        <div class="ppath" title="${esc(p.repo_path)}">${esc(p.repo_path)}</div>
+        <div class="pbar-row"><div class="pbar"><i style="width:${pct}%"></i></div><span class="ppct">${pct}%</span></div>
+        <div class="pstats">
+          <div><span>任务</span><b>${total}</b></div>
+          <div><span>进行中</span><b class="${p.task_running ? 'hot' : ''}">${p.task_running || 0}</b></div>
+          <div><span>待验收</span><b class="${p.task_review ? 'warm' : ''}">${p.task_review || 0}</b></div>
+          <div><span>已完成</span><b class="ok">${done}</b></div>
+          <div><span>阻塞</span><b class="${p.task_blocked ? 'bad' : ''}">${p.task_blocked || 0}</b></div>
+          <div><span>待审批</span><b class="${p.pending_approvals ? 'warm' : ''}">${p.pending_approvals || 0}</b></div>
+          <div><span>记忆</span><b title="生效 ${p.mem_active || 0} · 候选 ${p.mem_candidate || 0}">${p.mem_active || 0}<small>+${p.mem_candidate || 0}</small></b></div>
+        </div>
+        <div class="pmeta">
+          <span class="chip">分支 ${esc(p.default_branch || 'main')}</span>
+          <span class="chip">${esc(last)}</span>
+          <span class="chip">登记于 ${esc(clockTime(p.created_at))}</span>
+          ${p.build_cmd ? `<span class="chip mono">构建 ${esc(p.build_cmd)}</span>` : ''}
+          ${p.test_cmd ? `<span class="chip mono">验证 ${esc(p.test_cmd)}</span>` : ''}
+        </div>
+        ${conv ? `<details><summary>项目规约</summary><div class="prose">${esc(conv)}</div></details>` : ''}
         <div class="pacts">
-          ${cur ? '' : `<button class="btn sm primary" data-act="use-project" data-id="${esc(p.id)}">进入项目</button>`}
+          ${cur ? '<span class="chip cyan">当前项目</span>' : `<button class="btn sm primary" data-act="use-project" data-id="${esc(p.id)}">进入项目</button>`}
+          <span class="sp"></span>
           <button class="btn sm ghost" data-act="edit-project" data-id="${esc(p.id)}">${IC.edit} 编辑</button>
-          <button class="btn sm danger" data-act="delete-project" data-id="${esc(p.id)}">${IC.trash} 删除</button>
+          <button class="btn sm ghost" data-act="delete-project" data-id="${esc(p.id)}" style="color:var(--bad)">${IC.trash} 删除</button>
         </div>
       </div>
-      <div class="pdesc">${esc(p.description || '（未填写描述）')}</div>
-      <div class="ppath mono" title="${esc(p.repo_path)}">${esc(p.repo_path)}</div>
-      <div class="pstats">
-        <div><span>任务</span><b>${p.task_total || 0}</b></div>
-        <div><span>进行中</span><b class="${p.task_running ? 'hot' : ''}">${p.task_running || 0}</b></div>
-        <div><span>待验收</span><b class="${p.task_review ? 'warm' : ''}">${p.task_review || 0}</b></div>
-        <div><span>已完成</span><b class="ok">${p.task_done || 0}</b></div>
-        <div><span>阻塞</span><b class="${p.task_blocked ? 'bad' : ''}">${p.task_blocked || 0}</b></div>
-        <div><span>待审批</span><b class="${p.pending_approvals ? 'warm' : ''}">${p.pending_approvals || 0}</b></div>
-        <div><span>记忆</span><b>${p.mem_active || 0}<small>+${p.mem_candidate || 0} 候选</small></b></div>
-      </div>
-      <div class="pmeta">
-        <span class="chip">分支 ${esc(p.default_branch || 'main')}</span>
-        ${p.build_cmd ? `<span class="chip mono">构建 ${esc(p.build_cmd)}</span>` : ''}
-        ${p.test_cmd ? `<span class="chip mono">验证 ${esc(p.test_cmd)}</span>` : ''}
-        <span class="chip">登记于 ${esc(clockTime(p.created_at))}</span>
-        ${p.last_activity_at ? `<span class="chip">最近活动 ${esc(relTimeStable(p.last_activity_at))}</span>` : ''}
-      </div>
-      ${conv ? `<details><summary>项目规约</summary><div class="prose">${esc(conv)}</div></details>` : ''}
     </div>`;
   }).join('');
   return `<div class="page">
     <div class="page-head"><div><h1 class="page-title">项目<span class="grad">管理</span></h1><div class="page-sub">${ps.length} 个项目 · 每个项目绑定一个本地 git 仓库、一套规约和默认验证命令</div></div>
     <div class="head-actions"><button class="btn primary" data-act="new-project">${IC.plus} 新建项目</button></div></div>
-    ${ps.length ? `<div class="pgrid">${cards}</div>` : `<div class="glass empty" style="padding:60px 20px"><div style="font-size:32px;margin-bottom:10px">📁</div>还没有项目。点右上角「新建项目」登记第一个。</div>`}
+    ${ps.length ? `${strip}<div class="pgrid">${cards}</div>` : `<div class="glass empty" style="padding:60px 20px"><div style="font-size:30px;margin-bottom:8px">📁</div>还没有项目。点右上角「新建项目」登记第一个。</div>`}
   </div>`;
 }
 
@@ -504,7 +670,7 @@ function renderActivity() {
     <div class="body"><div class="t1">${esc(describeEvent(a.kind, a.payload))}</div><div class="t2">${esc(a.task_title || '系统')} · ${esc(a.actor)} · ${esc(a.kind)}</div></div>
     <div class="time">${esc(clockTime(a.at))}</div></div>`).join('') || '<div class="empty">暂无活动</div>';
   return `<div class="page"><div class="page-head"><div><h1 class="page-title">活动<span class="grad">审计</span></h1><div class="page-sub">最近 100 条全链路事件</div></div></div>
-    <div class="glass act-list" style="padding:10px 14px;max-height:none">${rows}</div></div>`;
+    <div class="glass act-wrap">${rows}</div></div>`;
 }
 
 // ---------- 任务抽屉 ----------
@@ -595,7 +761,7 @@ function drawerHandoffs(d) {
 
 function drawerApprovals(d) {
   if (!d.approvals.length) return '<div class="empty">这个任务还没有审批记录</div>';
-  return d.approvals.map((a) => `<div class="appr" style="border-color:${a.status === 'pending' ? '#A9752A55' : 'var(--line)'}">
+  return d.approvals.map((a) => `<div class="appr${a.status === 'pending' ? ' pending' : ''}">
     <div class="ah"><span class="chip ${a.status === 'pending' ? 'amber' : a.status === 'denied' ? 'red' : 'lime'}">${esc(approvalStatusLabel(a.status))}</span><span class="chip">${esc(a.kind)}</span><span class="chip mono">${esc(a.id)}</span><span style="margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)">${esc(clockTime(a.created_at))}</span></div>
     <pre>${esc(summarizeApproval(a.kind, a.request))}</pre>
     ${a.status === 'pending' ? `<div class="aa"><button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">允许一次</button><button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">拒绝</button></div>` : ''}
@@ -607,6 +773,7 @@ function drawerApprovals(d) {
 function closeModal() { S.modal = null; const w = document.getElementById('modalWrap'); w.className = ''; w.innerHTML = ''; }
 
 function openModal(html) {
+  S.modal = { open: true };
   const w = document.getElementById('modalWrap');
   w.className = 'open';
   w.innerHTML = html;
@@ -780,6 +947,7 @@ async function act(name, el, ev) {
       break;
     }
     case 'refresh': el.classList.add('spin'); await tick(); setTimeout(() => el.classList.remove('spin'), 800); break;
+    case 'theme': setTheme(getTheme() === 'dark' ? 'light' : 'dark'); break;
     case 'new-project': openProjectModal(); break;
     case 'edit-project': { const p = (S.projects || []).find((x) => x.id === id); if (p) openProjectModal(p); break; }
     case 'use-project': {
@@ -940,7 +1108,9 @@ function chatMsgsHtml() {
 }
 
 function chatShellHtml() {
-  return `<div class="page chat-wrap">
+  return `<div class="page chat-page">
+    <div class="page-head"><div><h1 class="page-title">需求<span class="grad">对话</span></h1><div class="page-sub">先用对话把需求聊清楚：助手整理成任务提案，你点「创建任务」才写入看板。</div></div></div>
+    <div class="chat-wrap">
     <aside class="conv-pane">
       <div class="conv-head"><span>对话</span><button class="btn xs primary" data-act="chat-new">${IC.plus} 新对话</button></div>
       <div class="conv-list" id="convList">${convListHtml()}</div>
@@ -956,6 +1126,7 @@ function chatShellHtml() {
         </div>
       </form>
     </section>
+    </div>
   </div>`;
 }
 
@@ -1152,7 +1323,8 @@ function bind() {
       return;
     }
     if (e.key === 'Escape') {
-      if (S.modal) { closeModal(); return; }
+      const mw = document.getElementById('modalWrap');
+      if (S.modal || (mw && mw.classList.contains('open'))) { closeModal(); return; }
       if (S.drawerId) { S.drawerId = null; S.detail = null; renderDrawer(); }
     }
   });
@@ -1191,8 +1363,10 @@ async function init() {
   }
   setInterval(() => tick(), 2200);
   updateElapsed();
+  updateClock();
   setInterval(() => {
     updateElapsed();
+    updateClock();
     if (S.live.runId && S.boot?.active_run && S.live.runId !== S.boot.active_run.id) { S.live = { runId: null, text: '' }; }
   }, 1000);
 }
