@@ -127,9 +127,23 @@ async function refreshPageData() {
     S.activeDetail = null;
   }
   if (S.drawerId) {
-    try { S.detail = await inv('task_detail', { task_id: S.drawerId }); } catch { S.detail = null; }
+    const prev = S.detail;
+    try { S.detail = mergeLoadedEvents(prev, await inv('task_detail', { task_id: S.drawerId })); } catch { S.detail = null; }
   }
   return tasksAll;
+}
+
+// 详情刷新只回最新 300 条；把用户手动「加载更早」拉过的旧事件保留下来
+function mergeLoadedEvents(prev, next) {
+  if (!prev || !next || !prev.task || !next.task || prev.task.id !== next.task.id) return next;
+  const evs = next.events || [];
+  const loaded = prev.events || [];
+  if (loaded.length > evs.length) {
+    const minId = evs.length ? evs[evs.length - 1].id : Infinity;
+    const older = loaded.filter((e) => e.id < minId);
+    next.events = evs.concat(older);
+  }
+  return next;
 }
 
 async function tick(force = false) {
@@ -716,7 +730,9 @@ function renderDrawer() {
     return;
   }
   const t = d.task;
-  const tabs = [['overview', '概览'], ['runs', `运行 ${d.runs.length}`], ['events', `事件 ${d.events.length}`], ['handoff', `交接包 ${d.handoffs.length}`], ['approvals', `审批 ${d.approvals.length}`]];
+  const evTotal = d.events_total ?? d.events.length;
+  const evLabel = evTotal > d.events.length ? `事件 ${d.events.length}/${evTotal}` : `事件 ${evTotal}`;
+  const tabs = [['overview', '概览'], ['runs', `运行 ${d.runs.length}`], ['events', evLabel], ['handoff', `交接包 ${d.handoffs.length}`], ['approvals', `审批 ${d.approvals.length}`]];
   let body = '';
   if (S.drawerTab === 'overview') body = drawerOverview(d);
   else if (S.drawerTab === 'runs') body = drawerRuns(d);
@@ -769,7 +785,11 @@ function drawerRuns(d) {
 function drawerEvents(d) {
   const evs = [...d.events].reverse();
   if (!evs.length) return '<div class="empty">暂无事件</div>';
-  return evs.map((e) => `<div class="ev"><span class="ek">${esc(e.kind)}</span><span class="eb">${esc(describeEvent(e.kind, e.payload))}<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-top:2px">${esc(e.actor)} · ${esc(clockTime(e.at))}</div></span></div>`).join('');
+  const total = d.events_total ?? evs.length;
+  const more = total > d.events.length
+    ? `<div class="ev-more"><span>已显示最新 ${d.events.length} 条，共 ${total} 条</span><button class="btn sm" data-act="events-more" data-id="${esc(d.task.id)}" ${S.eventsLoading ? 'disabled' : ''}>${S.eventsLoading ? '加载中…' : '加载更早的 300 条'}</button></div>`
+    : '';
+  return evs.map((e) => `<div class="ev"><span class="ek">${esc(e.kind)}</span><span class="eb">${esc(describeEvent(e.kind, e.payload))}<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-top:2px">${esc(e.actor)} · ${esc(clockTime(e.at))}</div></span></div>`).join('') + more;
 }
 
 function drawerHandoffs(d) {
@@ -1005,6 +1025,22 @@ async function act(name, el, ev) {
     case 'new-memory': openMemoryModal(); break;
     case 'close-modal': closeModal(); break;
     case 'open-task': S.drawerId = id; S.drawerTab = 'overview'; S.detail = null; try { S.detail = await inv('task_detail', { task_id: id }); renderDrawer(); } catch (e) { toast(e.message || String(e), 'err'); } break;
+    case 'events-more': {
+      const d = S.detail;
+      if (!d || !d.events?.length || S.eventsLoading) break;
+      S.eventsLoading = true;
+      renderDrawer();
+      try {
+        const before = d.events[d.events.length - 1].id;
+        const r = await inv('task_events', { task_id: id, before_id: before, limit: 300 });
+        const seen = new Set(d.events.map((e) => e.id));
+        for (const e of r.events || []) if (!seen.has(e.id)) d.events.push(e);
+        d.events_total = r.total ?? d.events_total;
+      } catch (e) { toast(e.message || String(e), 'err'); }
+      S.eventsLoading = false;
+      renderDrawer();
+      break;
+    }
     case 'close-drawer': S.drawerId = null; S.detail = null; renderDrawer(); break;
     case 'drawer-tab': S.drawerTab = el.dataset.tab; renderDrawer(); break;
     case 'dispatch': {

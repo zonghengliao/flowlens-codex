@@ -99,6 +99,13 @@ fn main() {
         }
         "task-list" => Ok(eng.tasks(&arg(&args, "--project").unwrap_or_default())),
         "task" => eng.task_detail(&arg(&args, "--id").unwrap_or_default()),
+        "task-events" => Ok(eng.task_events(
+            &arg(&args, "--id").unwrap_or_default(),
+            arg(&args, "--before").and_then(|s| s.parse::<i64>().ok()),
+            arg(&args, "--limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(300),
+        )),
         "dispatch" => {
             // 独立进程一退出，派发起的会话线程就跟着没了，任务会永远卡在 running。
             // 所以 CLI 的 dispatch 与 run 同义：派发并等到任务离开 running 再返回。

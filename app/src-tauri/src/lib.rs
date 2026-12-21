@@ -57,6 +57,16 @@ fn task_detail(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn task_events(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(300);
+    Ok(state.task_events(
+        &s(&payload, "task_id"),
+        payload.get("before_id").and_then(|v| v.as_i64()),
+        limit,
+    ))
+}
+
+#[tauri::command]
 fn dispatch_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     let run_id = state.dispatch(&s(&payload, "task_id"))?;
     Ok(json!({"run_id": run_id}))
@@ -226,6 +236,7 @@ pub fn run() {
             list_tasks,
             create_task,
             task_detail,
+            task_events,
             dispatch_task,
             interrupt_run,
             approve_approval,

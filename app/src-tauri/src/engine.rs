@@ -1899,9 +1899,38 @@ impl Engine {
             let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2)}))).map_err(|e| e.to_string())?;
             it.flatten().collect()
         };
+        let events_total: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM task_events WHERE task_id=?",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         Ok(
-            json!({"task": task, "runs": runs, "events": events, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children}),
+            json!({"task": task, "runs": runs, "events": events, "events_total": events_total, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children}),
         )
+    }
+
+    /// 事件分页：返回比 before_id 更早的一页事件（含总数）
+    pub fn task_events(&self, task_id: &str, before_id: Option<i64>, limit: i64) -> Value {
+        let limit = limit.clamp(1, 1000);
+        let c = self.db.lock().unwrap();
+        let total: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM task_events WHERE task_id=?",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut out: Vec<Value> = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT id,kind,actor,payload_json,at,run_id FROM task_events WHERE task_id=? AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3") {
+            if let Ok(rows) = st.query_map(params![task_id, before_id, limit], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0).unwrap_or(0), "kind": db::row_str(r, 1), "actor": db::row_str(r, 2), "payload": db::row_json(r, 3, json!({})), "at": r.get::<_, i64>(4).unwrap_or(0), "run_id": db::row_str(r, 5)}))
+            }) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!({"events": out, "total": total})
     }
 
     // ---------- 审批与记忆 ----------
