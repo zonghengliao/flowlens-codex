@@ -30,6 +30,24 @@ fn main() {
             "conventions_md": arg(&args, "--conv").unwrap_or_default(),
         })),
         "project-list" => Ok(eng.projects()),
+        "project-update" => {
+            let mut p = json!({"id": arg(&args, "--id").unwrap_or_default()});
+            for (flag, key) in [
+                ("--name", "name"),
+                ("--repo", "repo_path"),
+                ("--desc", "description"),
+                ("--build", "build_cmd"),
+                ("--test", "test_cmd"),
+                ("--conv", "conventions_md"),
+                ("--branch", "default_branch"),
+            ] {
+                if let Some(v) = arg(&args, flag) {
+                    p[key] = json!(v);
+                }
+            }
+            eng.update_project(&p)
+        }
+        "project-delete" => eng.delete_project(&arg(&args, "--id").unwrap_or_default()),
         "roles" => Ok(eng.roles()),
         "activity" => Ok(eng.recent_activity(
             arg(&args, "--limit")
@@ -215,7 +233,7 @@ fn main() {
         )),
         "runs" => Ok(eng.runs(30)),
         _ => {
-            println!("用法：flc-cli <bootstrap|project-add|project-list|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs> [参数]");
+            println!("用法：flc-cli <bootstrap|project-add|project-list|project-update|project-delete|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs> [参数]");
             return;
         }
     };

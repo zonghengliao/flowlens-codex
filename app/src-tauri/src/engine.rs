@@ -272,12 +272,33 @@ impl Engine {
 
     pub fn projects(&self) -> Value {
         let c = self.db.lock().unwrap();
-        let mut st = c.prepare("SELECT id,name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,created_at FROM projects WHERE deleted_at IS NULL ORDER BY created_at DESC").ok();
+        // 项目列表带统计：任务总数 / 进行中 / 待验收 / 已完成 / 阻塞 / 待审批 / 记忆（已采纳+候选）/ 最近活动
+        let sql = "SELECT p.id,p.name,p.description,p.repo_path,p.default_branch,p.build_cmd,p.test_cmd,p.conventions_md,p.created_at,
+            (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL),
+            (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='running'),
+            (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='review'),
+            (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='done'),
+            (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='blocked'),
+            (SELECT COUNT(*) FROM approvals a WHERE a.status='pending' AND a.task_id IN (SELECT id FROM tasks t WHERE t.project_id=p.id)),
+            (SELECT COUNT(*) FROM memories m WHERE m.scope_id=p.id AND m.status='active'),
+            (SELECT COUNT(*) FROM memories m WHERE m.scope_id=p.id AND m.status='candidate'),
+            (SELECT MAX(e.at) FROM task_events e WHERE e.task_id IN (SELECT id FROM tasks t WHERE t.project_id=p.id))
+            FROM projects p WHERE p.deleted_at IS NULL ORDER BY p.created_at DESC";
         let mut out = Vec::new();
-        if let Some(ref mut s) = st {
-            if let Ok(rows) = s.query_map([], |r| {
+        if let Ok(mut st) = c.prepare(sql) {
+            if let Ok(rows) = st.query_map([], |r| {
                 let repo = db::row_str(r, 3);
-                Ok(json!({"id": db::row_str(r,0), "name": db::row_str(r,1), "description": db::row_str(r,2), "repo_path": repo, "repo_ok": is_git_repo(&repo), "default_branch": db::row_str(r,4), "build_cmd": db::row_str(r,5), "test_cmd": db::row_str(r,6), "conventions_md": db::row_str(r,7), "created_at": r.get::<_, i64>(8).unwrap_or(0)}))
+                Ok(json!({
+                    "id": db::row_str(r,0), "name": db::row_str(r,1), "description": db::row_str(r,2),
+                    "repo_path": repo, "repo_ok": is_git_repo(&repo), "default_branch": db::row_str(r,4),
+                    "build_cmd": db::row_str(r,5), "test_cmd": db::row_str(r,6), "conventions_md": db::row_str(r,7),
+                    "created_at": r.get::<_, i64>(8).unwrap_or(0),
+                    "task_total": r.get::<_, i64>(9).unwrap_or(0), "task_running": r.get::<_, i64>(10).unwrap_or(0),
+                    "task_review": r.get::<_, i64>(11).unwrap_or(0), "task_done": r.get::<_, i64>(12).unwrap_or(0),
+                    "task_blocked": r.get::<_, i64>(13).unwrap_or(0), "pending_approvals": r.get::<_, i64>(14).unwrap_or(0),
+                    "mem_active": r.get::<_, i64>(15).unwrap_or(0), "mem_candidate": r.get::<_, i64>(16).unwrap_or(0),
+                    "last_activity_at": r.get::<_, Option<i64>>(17).ok().flatten()
+                }))
             }) {
                 for x in rows.flatten() { out.push(x); }
             }
@@ -330,6 +351,112 @@ impl Engine {
             json!({"name": name, "repo_path": repo}),
         );
         Ok(json!({"id": id}))
+    }
+
+    /// 编辑项目：只改传入的字段，其余保持原值；改仓库路径时同样校验目录 + git 仓库。
+    pub fn update_project(&self, p: &Value) -> Result<Value, String> {
+        let id = p
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            return Err("缺少项目 ID".into());
+        }
+        let c = self.db.lock().unwrap();
+        type Row = (String, String, String, String, String, String, String);
+        let old: Option<Row> = c
+            .query_row(
+                "SELECT name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md FROM projects WHERE id=? AND deleted_at IS NULL",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .ok();
+        let Some((o_name, o_desc, o_repo, o_branch, o_build, o_test, o_conv)) = old else {
+            return Err("项目不存在".into());
+        };
+        let pick = |k: &str, dflt: &str| {
+            p.get(k)
+                .and_then(|v| v.as_str())
+                .map(|x| x.trim().to_string())
+                .unwrap_or_else(|| dflt.to_string())
+        };
+        let name = pick("name", &o_name);
+        let desc = pick("description", &o_desc);
+        let repo = pick("repo_path", &o_repo);
+        let branch = pick("default_branch", &o_branch);
+        let build = pick("build_cmd", &o_build);
+        let test = pick("test_cmd", &o_test);
+        let conv = pick("conventions_md", &o_conv);
+        if name.is_empty() {
+            return Err("项目名称不能为空".into());
+        }
+        if repo.is_empty() {
+            return Err("仓库路径不能为空".into());
+        }
+        if repo != o_repo {
+            if !PathBuf::from(&repo).is_dir() {
+                return Err(format!("仓库目录不存在: {repo}"));
+            }
+            if !is_git_repo(&repo) {
+                return Err(format!("不是 git 仓库: {repo}"));
+            }
+        }
+        let branch = if branch.is_empty() {
+            "main".to_string()
+        } else {
+            branch
+        };
+        c.execute(
+            "UPDATE projects SET name=?,description=?,repo_path=?,default_branch=?,build_cmd=?,test_cmd=?,conventions_md=?,updated_at=? WHERE id=?",
+            params![name, desc, repo, branch, build, test, conv, now(), id],
+        )
+        .map_err(|e| format!("更新项目失败: {e}"))?;
+        db::audit(
+            &c,
+            "human",
+            "update_project",
+            &id,
+            json!({"name": name, "repo_path": repo}),
+        );
+        Ok(json!({"id": id}))
+    }
+
+    /// 删除项目（软删）：有任务在跑时拒绝；项目下的任务/运行记录保留在库里不物理删除。
+    pub fn delete_project(&self, id: &str) -> Result<Value, String> {
+        if id.is_empty() {
+            return Err("缺少项目 ID".into());
+        }
+        let c = self.db.lock().unwrap();
+        let exists: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE id=? AND deleted_at IS NULL",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err("项目不存在".into());
+        }
+        let running: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE project_id=? AND deleted_at IS NULL AND status='running'",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if running > 0 {
+            return Err(format!(
+                "项目里还有 {running} 个任务在运行，先中断或等它结束再删除"
+            ));
+        }
+        c.execute(
+            "UPDATE projects SET deleted_at=?, updated_at=? WHERE id=?",
+            params![now(), now(), id],
+        )
+        .map_err(|e| format!("删除项目失败: {e}"))?;
+        db::audit(&c, "human", "delete_project", id, json!({"id": id}));
+        Ok(json!({"ok": true}))
     }
 
     pub fn roles(&self) -> Value {

@@ -27,6 +27,16 @@ fn create_project(state: State<Engine>, payload: Value) -> Result<Value, String>
 }
 
 #[tauri::command]
+fn update_project(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.update_project(&payload)
+}
+
+#[tauri::command]
+fn delete_project(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.delete_project(&s(&payload, "id"))
+}
+
+#[tauri::command]
 fn list_roles(state: State<Engine>) -> Value {
     state.roles()
 }
@@ -165,6 +175,8 @@ pub fn run() {
             app_bootstrap,
             list_projects,
             create_project,
+            update_project,
+            delete_project,
             list_roles,
             list_tasks,
             create_task,
@@ -371,6 +383,89 @@ mod tests {
             .unwrap();
         let det = eng.task_detail(t["id"].as_str().unwrap()).unwrap();
         assert_eq!(det["task"]["status"], "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn project_update_and_soft_delete_with_stats() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let p = eng
+            .create_project(&serde_json::json!({"name":"p1","repo_path":repo.to_string_lossy()}))
+            .unwrap();
+        let id = p["id"].as_str().unwrap().to_string();
+        let t1 = eng
+            .create_task(&serde_json::json!({"project_id":id,"title":"t1","status":"ready"}))
+            .unwrap();
+        let _t2 = eng
+            .create_task(&serde_json::json!({"project_id":id,"title":"t2"}))
+            .unwrap();
+        eng.add_memory(&serde_json::json!({"scope":"project","scope_id":id,"kind":"fact","title":"m","content":"c"}))
+            .unwrap();
+
+        // 只传 name / test_cmd，其余字段保持原值
+        eng.update_project(&serde_json::json!({"id":id,"name":"改名","test_cmd":"cargo test"}))
+            .unwrap();
+        let list = eng.projects();
+        let row = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id)
+            .cloned()
+            .unwrap();
+        assert_eq!(row["name"], "改名");
+        assert_eq!(row["test_cmd"], "cargo test");
+        assert_eq!(row["repo_path"], repo.to_string_lossy().as_ref());
+        assert_eq!(row["task_total"], 2);
+        assert_eq!(row["mem_candidate"], 1);
+
+        // 改到非 git 目录要报错
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(eng
+            .update_project(&serde_json::json!({"id":id,"repo_path": plain.to_string_lossy()}))
+            .is_err());
+        // 名称为空要报错
+        assert!(eng
+            .update_project(&serde_json::json!({"id":id,"name":" "}))
+            .is_err());
+
+        // 有任务在跑不让删；停下后可软删；重复删除报错
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='running' WHERE id=?",
+                rusqlite::params![t1["id"].as_str().unwrap()],
+            )
+            .unwrap();
+        }
+        assert!(eng.delete_project(&id).is_err());
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='todo' WHERE id=?",
+                rusqlite::params![t1["id"].as_str().unwrap()],
+            )
+            .unwrap();
+        }
+        eng.delete_project(&id).unwrap();
+        assert!(eng
+            .projects()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["id"] != id));
+        assert!(eng.delete_project(&id).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

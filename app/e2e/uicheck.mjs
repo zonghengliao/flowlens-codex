@@ -72,7 +72,9 @@ function invokeMap(cmd, p = {}) {
   switch (cmd) {
     case 'app_bootstrap': return cli(['bootstrap']);
     case 'list_projects': return cli(['project-list']);
-    case 'create_project': return cli(['project-add', ...opt('--name', p.name), ...opt('--repo', p.repo_path), ...opt('--desc', p.description), ...opt('--build', p.build_cmd), ...opt('--test', p.test_cmd), ...opt('--conv', p.conventions_md)]);
+    case 'create_project': return cli(['project-add', ...opt('--name', p.name), ...opt('--repo', p.repo_path), ...opt('--desc', p.description), ...opt('--build', p.build_cmd), ...opt('--test', p.test_cmd), ...opt('--conv', p.conventions_md), ...opt('--branch', p.default_branch)]);
+    case 'update_project': return cli(['project-update', '--id', s(p.id), ...opt('--name', p.name), ...opt('--repo', p.repo_path), ...opt('--desc', p.description), ...opt('--build', p.build_cmd), ...opt('--test', p.test_cmd), ...opt('--conv', p.conventions_md), ...opt('--branch', p.default_branch)]);
+    case 'delete_project': return cli(['project-delete', '--id', s(p.id)]);
     case 'list_roles': return cli(['roles']);
     case 'list_tasks': return cli(['task-list', ...opt('--project', p.project_id)]);
     case 'create_task': return cli(['task-add', ...opt('--project', p.project_id), ...opt('--title', p.title), ...opt('--spec', p.spec_md), ...opt('--acceptance', (p.acceptance || []).join('|')), ...opt('--role', p.role_id), ...opt('--verify', p.verify_cmd), ...opt('--parent', p.parent_id), ...opt('--status', p.status || 'todo')]);
@@ -240,7 +242,35 @@ try {
     report.push('静置 7s 无整页重建 ✓（不闪烁）');
   }
 
-  // 2) 任务看板
+  // 2) 项目管理
+  await gotoPage('projects');
+  await waitText('项目管理');
+  await page.waitForSelector('.pcard', { timeout: 8000 });
+  const pcards = await page.locator('.pcard').count();
+  await shot('01b-projects');
+  report.push(`项目管理 ✓（${pcards} 个项目卡）`);
+  // 编辑弹窗：打开 + 保存（改描述再加回原值），验证 update_project 走通
+  const ep = page.locator('[data-act="edit-project"]').first();
+  if (await ep.count()) {
+    await ep.click();
+    await page.waitForTimeout(400);
+    await shot('01b-project-edit');
+    const descInp = page.locator('form[data-form="project"] [name="description"]');
+    const orig = await descInp.inputValue();
+    await descInp.fill(orig || 'uicheck 描述');
+    await page.locator('form[data-form="project"] button[type="submit"]').click();
+    await page.waitForTimeout(700);
+    await descInp.waitFor({ state: 'detached', timeout: 4000 }).catch(() => {});
+    // 恢复原描述
+    await ep.click();
+    await page.waitForTimeout(350);
+    await descInp.fill(orig);
+    await page.locator('form[data-form="project"] button[type="submit"]').click();
+    await page.waitForTimeout(600);
+    report.push('项目编辑保存 ✓');
+  }
+
+  // 3) 任务看板
   await gotoPage('board');
   await waitText('任务看板');
   await page.waitForSelector('.tcard', { timeout: 8000 });

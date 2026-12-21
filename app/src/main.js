@@ -29,10 +29,13 @@ const IC = {
   checkcircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.7 2.7L16 9.5"/></svg>',
   brain: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4.5a3 3 0 0 0-3 3 3 3 0 0 0-2 4.8 3 3 0 0 0 2.2 4.6 3 3 0 0 0 5.8 1V5.5a2 2 0 0 0-3-1z"/><path d="M14.5 4.5a3 3 0 0 1 3 3 3 3 0 0 1 2 4.8 3 3 0 0 1-2.2 4.6 3 3 0 0 1-5.8 1"/></svg>',
   alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5L2.5 20h19L12 3.5z"/><path d="M12 10v4.5M12 17.5v.01"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.4h6a1.5 1.5 0 0 0 1.5-1.4l1-12.5"/><path d="M10 11v6M14 11v6"/></svg>',
 };
 
 const NAV = [
   { id: 'overview', label: '指挥中心', icon: IC.overview },
+  { id: 'projects', label: '项目管理', icon: IC.folder },
   { id: 'board', label: '任务看板', icon: IC.board },
   { id: 'approvals', label: '审批收件箱', icon: IC.approvals, badge: 'approvals' },
   { id: 'memory', label: '记忆库', icon: IC.memory, badge: 'memories' },
@@ -91,6 +94,7 @@ async function refreshPageData() {
   } else S.tasks = [];
   if (S.page === 'approvals' || (S.boot && S.boot.pending_approvals > 0)) S.approvals = await inv('list_approvals', { pending_only: false });
   if (S.page === 'memory') S.memories = await inv('list_memories', { project_id: S.projectId || '' });
+  if (S.page === 'projects') S.projects = await inv('list_projects');
   if (S.page === 'roles') S.roles = await inv('list_roles');
   if (S.page === 'activity') S.activity = await inv('recent_activity', { limit: 100 });
   if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 16 });
@@ -163,6 +167,7 @@ function renderMain() {
   let html = '';
   switch (S.page) {
     case 'overview': html = renderOverview(); break;
+    case 'projects': html = renderProjects(); break;
     case 'board': html = renderBoard(); break;
     case 'approvals': html = renderApprovals(); break;
     case 'memory': html = renderMemory(); break;
@@ -390,6 +395,51 @@ function renderApprovals() {
   </div>`;
 }
 
+// ---------- 项目管理 ----------
+
+function renderProjects() {
+  const ps = S.projects || [];
+  const cards = ps.map((p) => {
+    const cur = p.id === S.projectId;
+    const conv = (p.conventions_md || '').trim();
+    return `<div class="pcard ${cur ? 'cur' : ''}">
+      <div class="phead">
+        <span class="porb">${IC.folder}</span>
+        <div class="pname"><b>${esc(p.name)}</b>${cur ? '<span class="chip cyan">当前项目</span>' : ''}<span class="chip ${p.repo_ok ? 'lime' : 'red'}">${p.repo_ok ? '仓库可用' : '仓库不可用'}</span></div>
+        <div class="pacts">
+          ${cur ? '' : `<button class="btn sm primary" data-act="use-project" data-id="${esc(p.id)}">进入项目</button>`}
+          <button class="btn sm ghost" data-act="edit-project" data-id="${esc(p.id)}">${IC.edit} 编辑</button>
+          <button class="btn sm danger" data-act="delete-project" data-id="${esc(p.id)}">${IC.trash} 删除</button>
+        </div>
+      </div>
+      <div class="pdesc">${esc(p.description || '（未填写描述）')}</div>
+      <div class="ppath mono" title="${esc(p.repo_path)}">${esc(p.repo_path)}</div>
+      <div class="pstats">
+        <div><span>任务</span><b>${p.task_total || 0}</b></div>
+        <div><span>进行中</span><b class="${p.task_running ? 'hot' : ''}">${p.task_running || 0}</b></div>
+        <div><span>待验收</span><b class="${p.task_review ? 'warm' : ''}">${p.task_review || 0}</b></div>
+        <div><span>已完成</span><b class="ok">${p.task_done || 0}</b></div>
+        <div><span>阻塞</span><b class="${p.task_blocked ? 'bad' : ''}">${p.task_blocked || 0}</b></div>
+        <div><span>待审批</span><b class="${p.pending_approvals ? 'warm' : ''}">${p.pending_approvals || 0}</b></div>
+        <div><span>记忆</span><b>${p.mem_active || 0}<small>+${p.mem_candidate || 0} 候选</small></b></div>
+      </div>
+      <div class="pmeta">
+        <span class="chip">分支 ${esc(p.default_branch || 'main')}</span>
+        ${p.build_cmd ? `<span class="chip mono">构建 ${esc(p.build_cmd)}</span>` : ''}
+        ${p.test_cmd ? `<span class="chip mono">验证 ${esc(p.test_cmd)}</span>` : ''}
+        <span class="chip">登记于 ${esc(clockTime(p.created_at))}</span>
+        ${p.last_activity_at ? `<span class="chip">最近活动 ${esc(relTimeStable(p.last_activity_at))}</span>` : ''}
+      </div>
+      ${conv ? `<details><summary>项目规约</summary><div class="prose">${esc(conv)}</div></details>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="page">
+    <div class="page-head"><div><h1 class="page-title">项目<span class="grad">管理</span></h1><div class="page-sub">${ps.length} 个项目 · 每个项目绑定一个本地 git 仓库、一套规约和默认验证命令</div></div>
+    <div class="head-actions"><button class="btn primary" data-act="new-project">${IC.plus} 新建项目</button></div></div>
+    ${ps.length ? `<div class="pgrid">${cards}</div>` : `<div class="glass empty" style="padding:60px 20px"><div style="font-size:32px;margin-bottom:10px">📁</div>还没有项目。点右上角「新建项目」登记第一个。</div>`}
+  </div>`;
+}
+
 // ---------- 记忆 ----------
 
 function renderMemory() {
@@ -558,18 +608,24 @@ function openModal(html) {
   if (first) setTimeout(() => first.focus(), 30);
 }
 
-function openProjectModal() {
-  openModal(`<form class="modal" data-form="project">
-    <h3>登记项目</h3><div class="msub">绑定一个本地 git 仓库。任务会在独立 worktree 里跑，不会弄脏主工作区。</div>
-    <div class="field"><label>项目名称</label><input class="inp" name="name" placeholder="例如：cloudpivot" required /></div>
-    <div class="field"><label>仓库路径 <span class="hint">本地 git 仓库绝对路径</span></label><input class="inp" name="repo_path" placeholder="/Users/…/repo" required /></div>
-    <div class="field"><label>一句话描述</label><input class="inp" name="description" placeholder="可选" /></div>
+function openProjectModal(p = null) {
+  const edit = !!p;
+  const v = (k) => esc((p && p[k]) || '');
+  openModal(`<form class="modal" data-form="project" data-id="${edit ? esc(p.id) : ''}">
+    <h3>${edit ? '编辑项目' : '登记项目'}</h3><div class="msub">绑定一个本地 git 仓库。任务会在独立 worktree 里跑，不会弄脏主工作区。</div>
+    <div class="field"><label>项目名称</label><input class="inp" name="name" value="${v('name')}" placeholder="例如：cloudpivot" required /></div>
+    <div class="field"><label>仓库路径 <span class="hint">本地 git 仓库绝对路径</span></label><input class="inp" name="repo_path" value="${v('repo_path')}" placeholder="/Users/…/repo" required /></div>
+    <div class="field"><label>一句话描述</label><input class="inp" name="description" value="${v('description')}" placeholder="可选" /></div>
     <div class="form-row">
-      <div class="field"><label>构建命令</label><input class="inp" name="build_cmd" placeholder="可选，如 pnpm build" /></div>
-      <div class="field"><label>默认验证命令</label><input class="inp" name="test_cmd" placeholder="可选，如 cargo test" /></div>
+      <div class="field"><label>构建命令</label><input class="inp" name="build_cmd" value="${v('build_cmd')}" placeholder="可选，如 pnpm build" /></div>
+      <div class="field"><label>默认验证命令</label><input class="inp mono" name="test_cmd" value="${v('test_cmd')}" placeholder="可选，如 cargo test" /></div>
     </div>
-    <div class="field"><label>项目规约 <span class="hint">会注入每次任务上下文</span></label><textarea class="inp" name="conventions_md" rows="3" placeholder="代码风格、禁区、常用命令…"></textarea></div>
-    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">登记项目</button></div>
+    <div class="form-row">
+      <div class="field"><label>默认分支</label><input class="inp mono" name="default_branch" value="${esc((p && p.default_branch) || 'main')}" placeholder="main" /></div>
+      <div class="field"></div>
+    </div>
+    <div class="field"><label>项目规约 <span class="hint">会注入每次任务上下文</span></label><textarea class="inp" name="conventions_md" rows="3" placeholder="代码风格、禁区、常用命令…">${v('conventions_md')}</textarea></div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">${edit ? '保存修改' : '登记项目'}</button></div>
   </form>`);
 }
 
@@ -620,13 +676,21 @@ async function submitForm(form) {
   const fd = new FormData(form);
   const g = (k) => String(fd.get(k) ?? '').trim();
   if (f === 'project') {
-    const r = await inv('create_project', { name: g('name'), repo_path: g('repo_path'), description: g('description'), build_cmd: g('build_cmd'), test_cmd: g('test_cmd'), conventions_md: g('conventions_md') });
-    S.projects = await inv('list_projects');
-    S.projectId = r.id;
-    localStorage.setItem('flc.project', r.id);
-    closeModal(); toast('项目已登记', 'ok');
-    S.page = 'board';
-    await tick();
+    const data = { name: g('name'), repo_path: g('repo_path'), description: g('description'), build_cmd: g('build_cmd'), test_cmd: g('test_cmd'), conventions_md: g('conventions_md'), default_branch: g('default_branch') };
+    if (form.dataset.id) {
+      await inv('update_project', { ...data, id: form.dataset.id });
+      S.projects = await inv('list_projects');
+      closeModal(); toast('项目已更新', 'ok');
+      await tick();
+    } else {
+      const r = await inv('create_project', data);
+      S.projects = await inv('list_projects');
+      S.projectId = r.id;
+      localStorage.setItem('flc.project', r.id);
+      closeModal(); toast('项目已登记', 'ok');
+      S.page = 'board';
+      await tick();
+    }
   } else if (f === 'task') {
     const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
     await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), status: g('status') });
@@ -653,6 +717,33 @@ async function act(name, el, ev) {
     case 'nav': S.page = el.dataset.page; S.memFilter = S.memFilter || 'candidate'; await tick(); break;
     case 'refresh': el.classList.add('spin'); await tick(); setTimeout(() => el.classList.remove('spin'), 800); break;
     case 'new-project': openProjectModal(); break;
+    case 'edit-project': { const p = (S.projects || []).find((x) => x.id === id); if (p) openProjectModal(p); break; }
+    case 'use-project': {
+      S.projectId = id;
+      localStorage.setItem('flc.project', id);
+      S.page = 'overview';
+      await tick();
+      break;
+    }
+    case 'delete-project': {
+      const p = (S.projects || []).find((x) => x.id === id);
+      if (!p) break;
+      const extra = p.task_total > 0 ? `\n项目下 ${p.task_total} 个任务记录会保留在库里，但不再显示在界面上。` : '';
+      if (!confirm(`删除项目「${p.name}」？${extra}`)) break;
+      try {
+        await inv('delete_project', { id });
+        S.projects = await inv('list_projects');
+        if (S.projectId === id) {
+          S.projectId = S.projects[0]?.id || null;
+          if (S.projectId) localStorage.setItem('flc.project', S.projectId); else localStorage.removeItem('flc.project');
+        }
+        S.drawerId = null; S.detail = null;
+        toast('项目已删除', 'ok');
+        await tick();
+        renderDrawer();
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
     case 'new-task': openTaskModal(); break;
     case 'new-memory': openMemoryModal(); break;
     case 'close-modal': closeModal(); break;
