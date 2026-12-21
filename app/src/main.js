@@ -1,0 +1,773 @@
+// FlowLens Codex · 前端应用（原生 ES 模块，无框架运行时）
+import {
+  esc, fmtNum, fmtDuration, relTime, clockTime, STATUS, RUN_STATUS, ROLE_ICON, KIND_ICON,
+  groupBoard, sortTasksByTree, summarizeApproval, describeEvent, memKindLabel, approvalStatusLabel,
+} from './fmt.js';
+
+const tauri = () => window.__TAURI__;
+async function inv(cmd, payload = {}) {
+  const c = tauri();
+  if (!c || !c.core) throw new Error('未在 Tauri 环境中运行');
+  return c.core.invoke(cmd, { payload });
+}
+
+const IC = {
+  overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.6"/><rect x="14" y="3" width="7" height="5" rx="1.6"/><rect x="14" y="12" width="7" height="9" rx="1.6"/><rect x="3" y="16" width="7" height="5" rx="1.6"/></svg>',
+  board: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></svg>',
+  approvals: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>',
+  memory: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="7.5" ry="3"/><path d="M4.5 5.5v6c0 1.65 3.35 3 7.5 3s7.5-1.35 7.5-3v-6"/><path d="M4.5 11.5v6c0 1.65 3.35 3 7.5 3s7.5-1.35 7.5-3v-6"/></svg>',
+  roles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.4"/><path d="M2.8 20c.6-3.4 3.1-5.2 6.2-5.2s5.6 1.8 6.2 5.2"/><circle cx="17" cy="9" r="2.6"/><path d="M16.2 14.9c2.6.2 4.4 1.6 5 4.1"/></svg>',
+  activity: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.2-6 4.2 12 2.4-6H21"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+  send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></svg>',
+  stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5l5 5 10-11"/></svg>',
+  x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
+  pulse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>',
+  checkcircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.7 2.7L16 9.5"/></svg>',
+  brain: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4.5a3 3 0 0 0-3 3 3 3 0 0 0-2 4.8 3 3 0 0 0 2.2 4.6 3 3 0 0 0 5.8 1V5.5a2 2 0 0 0-3-1z"/><path d="M14.5 4.5a3 3 0 0 1 3 3 3 3 0 0 1 2 4.8 3 3 0 0 1-2.2 4.6 3 3 0 0 1-5.8 1"/></svg>',
+  alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5L2.5 20h19L12 3.5z"/><path d="M12 10v4.5M12 17.5v.01"/></svg>',
+};
+
+const NAV = [
+  { id: 'overview', label: '指挥中心', icon: IC.overview },
+  { id: 'board', label: '任务看板', icon: IC.board },
+  { id: 'approvals', label: '审批收件箱', icon: IC.approvals, badge: 'approvals' },
+  { id: 'memory', label: '记忆库', icon: IC.memory, badge: 'memories' },
+  { id: 'roles', label: '角色团队', icon: IC.roles },
+  { id: 'activity', label: '活动审计', icon: IC.activity },
+];
+
+const S = {
+  boot: null, projects: [], projectId: null, roles: [], page: 'overview',
+  tasks: [], approvals: [], memories: [], activity: [], runs: [],
+  memFilter: 'candidate',
+  drawerId: null, drawerTab: 'overview', detail: null,
+  activeDetail: null, live: { runId: null, text: '' },
+  modal: null, loading: false, tickBusy: false,
+};
+
+// ---------- 基础设施 ----------
+
+function toast(msg, kind = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  document.getElementById('toast').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 320); }, 3200);
+}
+
+function project() { return S.projects.find((p) => p.id === S.projectId) || null; }
+
+function statusPill(st) {
+  const m = STATUS[st] || STATUS.todo;
+  return `<span class="chip" style="color:${m.color};border-color:${m.color}55;background:${m.color}14">${esc(m.label)}</span>`;
+}
+
+async function refreshBoot() {
+  S.boot = await inv('app_bootstrap');
+}
+
+async function refreshPageData() {
+  const tasksAll = [];
+  if (S.projectId) {
+    S.tasks = await inv('list_tasks', { project_id: S.projectId });
+    tasksAll.push(...S.tasks);
+  } else S.tasks = [];
+  if (S.page === 'approvals' || (S.boot && S.boot.pending_approvals > 0)) S.approvals = await inv('list_approvals', { pending_only: false });
+  if (S.page === 'memory') S.memories = await inv('list_memories', { project_id: S.projectId || '' });
+  if (S.page === 'roles') S.roles = await inv('list_roles');
+  if (S.page === 'activity') S.activity = await inv('recent_activity', { limit: 100 });
+  if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 16 });
+  if (S.page === 'board') {
+    // 看板只依赖 tasks
+  }
+  if (S.page === 'overview' && S.boot && S.boot.active_run) {
+    try { S.activeDetail = await inv('task_detail', { task_id: S.boot.active_run.task_id }); } catch { S.activeDetail = null; }
+  } else if (S.page === 'overview') {
+    S.activeDetail = null;
+  }
+  if (S.drawerId) {
+    try { S.detail = await inv('task_detail', { task_id: S.drawerId }); } catch { S.detail = null; }
+  }
+  return tasksAll;
+}
+
+async function tick(force = false) {
+  if (S.tickBusy) return;
+  S.tickBusy = true;
+  try {
+    await refreshBoot();
+    await refreshPageData();
+    renderChrome();
+    renderMain();
+    if (S.drawerId) renderDrawer();
+    if (S.page === 'overview') updateLiveFeed();
+  } catch (e) {
+    console.error(e);
+  } finally {
+    S.tickBusy = false;
+  }
+}
+
+// ---------- 顶栏 / 侧栏 ----------
+
+function renderChrome() {
+  const p = project();
+  const ps = document.getElementById('projSwitch');
+  if (S.projects.length === 0) {
+    ps.innerHTML = `<div class="proj-pill"><span class="dot bad"></span><span>尚未登记项目</span></div>`;
+  } else {
+    const opts = S.projects.map((x) => `<option value="${esc(x.id)}" ${x.id === S.projectId ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+    ps.innerHTML = `<div class="proj-pill" title="${esc(p ? p.repo_path : '')}"><span class="dot ${p && p.repo_ok ? '' : 'bad'}"></span><select id="projSelect">${opts}</select><span class="path">${esc(p ? p.repo_path : '')}</span></div>`;
+  }
+  document.getElementById('topRight').innerHTML = `
+    <span class="ver-chip" title="Codex 引擎版本">codex ${esc(S.boot?.codex_version || '…')}</span>
+    <button class="ibtn" data-act="refresh" title="刷新">${IC.refresh}</button>`;
+
+  const b = S.boot || { counts: {}, pending_approvals: 0, pending_memories: 0 };
+  document.getElementById('nav').innerHTML = NAV.map((n) => {
+    let badge = '';
+    if (n.badge === 'approvals' && b.pending_approvals > 0) badge = `<span class="nav-badge amber">${b.pending_approvals}</span>`;
+    if (n.badge === 'memories' && b.pending_memories > 0) badge = `<span class="nav-badge">${b.pending_memories}</span>`;
+    return `<button class="nav-item ${S.page === n.id ? 'on' : ''}" data-act="nav" data-page="${n.id}">${n.icon}<span class="lbl">${n.label}</span>${badge}</button>`;
+  }).join('');
+
+  const run = b.active_run;
+  document.getElementById('sideFoot').innerHTML = `
+    <div><span class="live-dot ${run ? 'on' : ''}"></span>${run ? '引擎运行中' : '引擎待命'}</div>
+    <div>WIP 上限 <b>${b.wip_limit ?? 1}</b> · 自动派发 <b>${b.auto_dispatch ? '开' : '关'}</b></div>
+    <div title="数据目录：${esc(b.data_dir || '')}">数据 <b>${esc(b.data_dir || '')}</b></div>`;
+}
+
+// ---------- 页面分发 ----------
+
+function renderMain() {
+  const el = document.getElementById('main');
+  let html = '';
+  switch (S.page) {
+    case 'overview': html = renderOverview(); break;
+    case 'board': html = renderBoard(); break;
+    case 'approvals': html = renderApprovals(); break;
+    case 'memory': html = renderMemory(); break;
+    case 'roles': html = renderRoles(); break;
+    case 'activity': html = renderActivity(); break;
+  }
+  const sc = el.scrollTop;
+  el.innerHTML = html;
+  el.scrollTop = sc;
+}
+
+// ---------- 总览 ----------
+
+function sparkSvg(color) {
+  return `<svg class="spark" viewBox="0 0 110 70"><path d="M0 55 C 15 50, 20 30, 35 36 S 55 58, 70 28 S 92 12, 110 6" fill="none" stroke="${color}" stroke-width="2.2" opacity="0.7"/><path d="M0 55 C 15 50, 20 30, 35 36 S 55 58, 70 28 S 92 12, 110 6 L110 70 L0 70Z" fill="${color}" opacity="0.08"/></svg>`;
+}
+
+function renderOnboard() {
+  return `
+  <div class="onboard page">
+    <div class="big-orb"></div>
+    <h1>给你的 Codex 装上<span class="grad">记忆与指挥部</span></h1>
+    <p>FlowLens Codex 是 Codex 之上的本地控制平面：项目、任务看板、角色分工、分层记忆、审批收件箱与交接包，全部落在你自己的机器上。</p>
+    <button class="btn primary" data-act="new-project">${IC.plus} 登记第一个项目</button>
+    <div class="feats">
+      <div class="feat"><b>🧠 记得住</b>分层记忆 + 每次尝试生成交接包，下一轮不用重复讲上下文。</div>
+      <div class="feat"><b>🗂 排得清</b>任务看板、父子依赖、独立 git worktree 与单并发调度。</div>
+      <div class="feat"><b>🛡 管得住</b>审批收件箱、验证门禁、成本归因与全链路审计。</div>
+    </div>
+  </div>`;
+}
+
+function renderOverview() {
+  if (!S.projects.length) return renderOnboard();
+  const b = S.boot;
+  const p = project();
+  const ar = b.active_run;
+  const counts = b.counts || {};
+  const readyNext = (S.tasks || []).find((t) => t.status === 'ready') || (S.tasks || []).find((t) => t.status === 'todo');
+
+  const statsHtml = `
+  <div class="stats">
+    <div class="glass stat c1">${sparkSvg('#22d3ee')}<div class="k">${IC.pulse} 运行中</div><div class="v">${counts.running || 0}<small>/ ${b.wip_limit ?? 1} WIP</small></div></div>
+    <div class="glass stat c2">${sparkSvg('#818cf8')}<div class="k">${IC.checkcircle} 待验收</div><div class="v">${counts.review || 0}<small>个任务</small></div></div>
+    <div class="glass stat c3">${sparkSvg('#a3e635')}<div class="k">${IC.check} 今日完成</div><div class="v">${b.done_today || 0}<small>个任务</small></div></div>
+    <div class="glass stat c4">${sparkSvg('#f472b6')}<div class="k">${IC.brain} 候选记忆</div><div class="v">${b.pending_memories || 0}<small>待审校</small></div></div>
+  </div>`;
+
+  let runHtml = '';
+  if (ar) {
+    const startedMs = (ar.started_at || 0) * 1000;
+    const elapsed = Math.max(0, (Date.now() - startedMs) / 1000);
+    const live = S.live.runId === ar.id ? S.live.text : '';
+    runHtml = `
+    <div class="run-info">
+      <div class="run-title">${esc(ar.title || ar.task_id)}</div>
+      <div class="run-meta">
+        ${statusPill('running')}
+        <span class="chip cyan mono">${esc(ar.id)}</span>
+        <span class="chip">${esc(RUN_STATUS[ar.status] || ar.status)}</span>
+      </div>
+      <div class="kv">
+        <div class="item"><div class="kk">已运行</div><div class="vv" id="elapsed">${fmtDuration(elapsed)}</div></div>
+        <div class="item"><div class="kk">输入 tokens</div><div class="vv">${fmtNum(ar.tokens_in)}</div></div>
+        <div class="item"><div class="kk">输出 tokens</div><div class="vv">${fmtNum(ar.tokens_out)}</div></div>
+        <div class="item"><div class="kk">缓存命中</div><div class="vv">${fmtNum(ar.tokens_cached)}</div></div>
+      </div>
+    </div>`;
+  } else {
+    runHtml = `
+    <div class="run-info">
+      <div class="run-title">引擎待命</div>
+      <div class="run-meta"><span class="chip lime">空闲</span><span class="chip">单并发调度中</span></div>
+      ${readyNext ? `<div class="idle-next"><div class="next-card"><span>下一个可派发：<b>${esc(readyNext.title)}</b></span><button class="btn primary sm" data-act="dispatch" data-id="${esc(readyNext.id)}">${IC.send} 派发</button></div></div>` : `<div class="page-sub" style="margin-top:12px">当前项目没有待派发的任务，去 <a href="#" data-act="nav" data-page="board">任务看板</a> 建一个。</div>`}
+    </div>`;
+  }
+
+  const lastAgent = S.live.runId === (ar && ar.id) ? S.live.text : (() => {
+    if (!S.activeDetail) return '';
+    const ev = (S.activeDetail.events || []).find((e) => e.kind === 'item' && e.payload?.type === 'agentMessage' && e.payload?.text);
+    return ev ? ev.payload.text : '';
+  })();
+
+  const runCard = `
+  <div class="glass run-card">
+    <div class="glow"></div>
+    <div class="card-head"><div class="card-title"><span class="dot" style="${ar ? '' : 'background:#64748b;box-shadow:none'}"></span>${ar ? '当前运行' : '运行面板'}</div>${ar ? `<button class="btn sm ghost" data-act="open-task" data-id="${esc(ar.task_id)}">查看详情 →</button>` : ''}</div>
+    <div class="radar-row">
+      <div class="radar ${ar ? '' : 'idle'}">
+        <div class="ring"></div><div class="ring r2"></div><div class="ring r3"></div>
+        <div class="sweep"></div>
+        <div class="core">${ar ? 'LIVE' : 'IDLE'}</div>
+      </div>
+      ${runHtml}
+    </div>
+    ${ar ? `<div class="live-feed" id="liveFeed">${lastAgent ? esc(lastAgent.slice(-1400)) + '<span class="cursor"></span>' : '<span style="color:var(--muted)">等待引擎输出…</span>'}</div>
+    <div class="run-actions">
+      <button class="btn danger sm" data-act="interrupt" data-run="${esc(ar.id)}">${IC.stop} 中断运行</button>
+      <button class="btn ghost sm" data-act="open-task" data-id="${esc(ar.task_id)}">${IC.folder} 任务详情</button>
+    </div>` : ''}
+  </div>`;
+
+  const acts = (S.activity || []).map((a) => {
+    const ic = KIND_ICON[a.kind] || '•';
+    return `<div class="act" ${a.task_id ? `data-act="open-task" data-id="${esc(a.task_id)}"` : ''}>
+      <div class="ic">${ic}</div>
+      <div class="body"><div class="t1">${esc(a.task_title || '系统')} · ${esc(describeEvent(a.kind, a.payload))}</div><div class="t2">${esc(a.kind)} · ${esc(a.actor)}</div></div>
+      <div class="time">${esc(relTime(a.at))}</div>
+    </div>`;
+  }).join('') || '<div class="empty">还没有活动记录</div>';
+
+  const actCard = `<div class="glass"><div class="card-head" style="padding:16px 18px 6px"><div class="card-title"><span class="dot" style="background:var(--pink);box-shadow:0 0 10px var(--pink)"></span>最近动态</div></div><div class="act-list">${acts}</div></div>`;
+
+  return `
+  <div class="page">
+    <div class="hero-line"><span class="bar"></span> 项目 · ${esc(p?.name || '')}</div>
+    <div class="page-head">
+      <div><h1 class="page-title">指挥<span class="grad">中心</span></h1><div class="page-sub">${esc(p?.description || '盯着引擎、批着审批、验收成果')}</div></div>
+      <div class="head-actions">
+        <label class="toggle" title="一个任务验收通过后自动派发下一个可派发任务"><input type="checkbox" id="autoToggle" ${b.auto_dispatch ? 'checked' : ''}/><span class="sw"></span>自动派发</label>
+        <button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button>
+      </div>
+    </div>
+    ${statsHtml}
+    <div class="ov-grid">${runCard}${actCard}</div>
+  </div>`;
+}
+
+function updateLiveFeed() {
+  const el = document.getElementById('liveFeed');
+  if (!el || !S.boot?.active_run) return;
+  const txt = S.live.runId === S.boot.active_run.id ? S.live.text : '';
+  if (!txt) return;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+  el.innerHTML = esc(txt.slice(-1400)) + '<span class="cursor"></span>';
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+// ---------- 看板 ----------
+
+function taskCard(t) {
+  const roleIcon = ROLE_ICON[t.role_id] || '🤖';
+  const parent = t.parent_id ? (S.tasks || []).find((x) => x.id === t.parent_id) : null;
+  const st = STATUS[t.status] || STATUS.todo;
+  const childInfo = t.child_total > 0 ? `<span class="chip">子 ${t.child_done}/${t.child_total}</span>` : '';
+  const tokens = t.last_tokens > 0 ? `<span title="最近一次运行 tokens">${fmtNum(t.last_tokens)} tok</span>` : '';
+  return `<div class="tcard ${st.col}" data-act="open-task" data-id="${esc(t.id)}">
+    ${parent ? `<div class="parent">↳ ${esc(parent.title)}</div>` : ''}
+    <div class="tt">${esc(t.title)}</div>
+    <div class="tmeta">
+      <span class="chip">${roleIcon} ${esc(t.role_name || '开发')}</span>
+      ${t.status === 'ready' ? '<span class="chip cyan">就绪</span>' : ''}
+      ${t.status === 'blocked' ? '<span class="chip red">阻塞</span>' : ''}
+      ${childInfo}
+      ${t.acceptance?.length ? `<span class="chip">${t.acceptance.length} 条验收</span>` : ''}
+    </div>
+    <div class="tfoot"><span>${esc(relTime(t.last_run_started || t.created_at))}</span>${tokens}</div>
+  </div>`;
+}
+
+function renderBoard() {
+  if (!S.projects.length) return renderOnboard();
+  if (!S.tasks.length) {
+    return `<div class="page"><div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">还没有任务，建第一张卡开始跑</div></div><div class="head-actions"><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
+    <div class="glass empty" style="padding:70px 20px"><div style="font-size:34px;margin-bottom:10px">🗂</div>看板是空的。点右上角「新建任务」。</div></div>`;
+  }
+  const sorted = sortTasksByTree(S.tasks);
+  const cols = groupBoard(sorted);
+  const defs = [
+    ['todo', '待办 / 就绪', '#38bdf8'], ['running', '运行中', '#22d3ee'], ['review', '待验收', '#fbbf24'], ['done', '已完成', '#a3e635'], ['blocked', '阻塞', '#fb7185'],
+  ];
+  const html = defs.map(([k, label, color]) => {
+    const items = cols[k] || [];
+    return `<div class="col"><div class="col-head"><span class="cdot" style="background:${color};box-shadow:0 0 8px ${color}"></span>${label}<span class="n">${items.length}</span></div>
+      <div class="col-body">${items.map(taskCard).join('') || '<div class="col-empty">— 空 —</div>'}</div></div>`;
+  }).join('');
+  return `<div class="page" style="max-width:none">
+    <div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">${S.tasks.length} 个任务 · 点击卡片打开详情与交接包</div></div>
+    <div class="head-actions"><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
+    <div class="board">${html}</div></div>`;
+}
+
+// ---------- 审批 ----------
+
+function renderApprovals() {
+  if (!S.projects.length) return renderOnboard();
+  const all = S.approvals || [];
+  const pending = all.filter((a) => a.status === 'pending');
+  const hist = all.filter((a) => a.status !== 'pending').slice(0, 30);
+  const pendHtml = pending.map((a) => {
+    const summary = summarizeApproval(a.kind, a.request);
+    const klabel = { command: '命令执行', file_change: '文件修改', network: '网络访问', other: '其他' }[a.kind] || a.kind;
+    return `<div class="appr">
+      <div class="ah"><span class="chip amber">${IC.approvals} 待审批</span><span class="chip ${a.risk === 'high' ? 'red' : 'amber'}">${a.risk === 'high' ? '高风险' : '中风险'}</span><span class="chip">${klabel}</span><span class="t">${esc(a.task_title || a.task_id)}</span><span class="chip mono" style="margin-left:auto">${esc(a.id)}</span></div>
+      <pre>${esc(summary)}</pre>
+      <div class="aa">
+        <button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">${IC.check} 允许一次</button>
+        <button class="btn sm" data-act="approve" data-id="${esc(a.id)}" data-decision="acceptForSession">本会话允许</button>
+        <button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">${IC.x} 拒绝</button>
+        <button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">查看任务 →</button>
+      </div>
+    </div>`;
+  }).join('') || `<div class="glass empty" style="padding:50px 20px"><div style="font-size:30px;margin-bottom:8px">🛡️</div>没有待审批的请求。引擎请求执行命令或改文件时，会停在这里等你拍板。</div>`;
+
+  const histHtml = hist.map((a) => `<div class="run-item" style="margin-bottom:7px">
+      <div class="rt"><span class="chip ${a.status === 'denied' ? 'red' : 'lime'}">${esc(approvalStatusLabel(a.status))}</span><span class="chip">${esc(a.kind)}</span><span style="font-weight:500;font-size:12.5px">${esc(a.task_title || a.task_id)}</span><span style="margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)">${esc(clockTime(a.created_at))}</span></div>
+    </div>`).join('') || '<div class="empty">暂无历史</div>';
+
+  return `<div class="page">
+    <div class="page-head"><div><h1 class="page-title">审批<span class="grad">收件箱</span></h1><div class="page-sub">${pending.length} 条待处理 · 人工拍板后引擎才继续</div></div></div>
+    ${pendHtml}
+    <div class="sect" style="margin-top:26px"><h4>历史记录</h4>${histHtml}</div>
+  </div>`;
+}
+
+// ---------- 记忆 ----------
+
+function renderMemory() {
+  if (!S.projects.length) return renderOnboard();
+  const counts = { candidate: 0, active: 0, rejected: 0, expired: 0 };
+  for (const m of S.memories) counts[m.status] = (counts[m.status] || 0) + 1;
+  const list = S.memories.filter((m) => S.memFilter === 'all' || m.status === S.memFilter);
+  const filters = [['candidate', `候选 ${counts.candidate || 0}`], ['active', `生效中 ${counts.active || 0}`], ['all', `全部 ${S.memories.length}`], ['rejected', `已拒绝 ${counts.rejected || 0}`]];
+  const cards = list.map((m) => {
+    const acts = m.status === 'candidate'
+      ? `<button class="btn good xs" data-act="mem-status" data-id="${esc(m.id)}" data-status="active">${IC.check} 采纳生效</button><button class="btn danger xs" data-act="mem-status" data-id="${esc(m.id)}" data-status="rejected">拒绝</button>`
+      : m.status === 'active'
+        ? `<button class="btn ghost xs" data-act="mem-status" data-id="${esc(m.id)}" data-status="expired">停用</button>`
+        : `<button class="btn ghost xs" data-act="mem-status" data-id="${esc(m.id)}" data-status="candidate">放回候选</button>`;
+    return `<div class="mem ${esc(m.status)}">
+      <div class="mh"><span class="chip ${m.status === 'candidate' ? 'amber' : m.status === 'active' ? 'cyan' : ''}">${memKindLabel(m.kind)}</span><span class="mtitle">${esc(m.title)}</span>${m.pinned ? '<span class="chip pink">置顶</span>' : ''}</div>
+      <div class="mcontent">${esc(m.content)}</div>
+      <div class="mfoot"><span>${m.scope === 'global' ? '全局' : '项目'}</span><span>置信 ${Math.round((m.confidence || 0) * 100)}%</span><span>被引用 ${m.use_count || 0} 次</span><span>${esc(relTime(m.updated_at || m.created_at))}</span></div>
+      <div class="macts">${acts}</div>
+    </div>`;
+  }).join('') || `<div class="glass empty" style="grid-column:1/-1;padding:50px 20px">这里空着。候选记忆可从任务交接包里一键沉淀，或点右上角手动添加。</div>`;
+
+  return `<div class="page">
+    <div class="page-head"><div><h1 class="page-title">记忆<span class="grad">库</span></h1><div class="page-sub">先进候选，人工审校后生效；生效记忆会在派发任务时装入上下文包</div></div>
+    <div class="head-actions"><button class="btn primary" data-act="new-memory">${IC.plus} 新记忆</button></div></div>
+    <div class="filter-row">${filters.map(([k, l]) => `<button class="fchip ${S.memFilter === k ? 'on' : ''}" data-act="mem-filter" data-f="${k}">${l}</button>`).join('')}</div>
+    <div class="cards">${cards}</div>
+  </div>`;
+}
+
+// ---------- 角色 ----------
+
+function renderRoles() {
+  const roles = S.roles || [];
+  return `<div class="page">
+    <div class="page-head"><div><h1 class="page-title">角色<span class="grad">团队</span></h1><div class="page-sub">每个角色一套规矩、沙箱与预算，派发任务时直接映射到 Codex 线程参数</div></div></div>
+    <div class="cards">${roles.map((r) => `<div class="role">
+      <div class="rn"><span class="orb">${ROLE_ICON[r.id] || '🤖'}</span>${esc(r.name)}${r.builtin ? '<span class="chip">内建</span>' : ''}</div>
+      <div class="rmis">${esc(r.mission)}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <span class="chip ${r.sandbox === 'read-only' ? 'cyan' : 'violet'}">沙箱 ${esc(r.sandbox)}</span>
+        <span class="chip amber">审批 ${esc(r.approval_policy)}</span>
+        <span class="chip">预算 ${fmtNum(r.budget_tokens)} tok</span>
+        <span class="chip mono">${esc(r.id)}</span>
+      </div>
+      <details><summary>查看角色规约</summary><div class="prose">${esc(r.rules_md)}</div></details>
+    </div>`).join('') || '<div class="glass empty">加载中…</div>'}</div>
+  </div>`;
+}
+
+// ---------- 活动 ----------
+
+function renderActivity() {
+  const rows = (S.activity || []).map((a) => `<div class="act" ${a.task_id ? `data-act="open-task" data-id="${esc(a.task_id)}"` : ''}>
+    <div class="ic">${KIND_ICON[a.kind] || '•'}</div>
+    <div class="body"><div class="t1">${esc(describeEvent(a.kind, a.payload))}</div><div class="t2">${esc(a.task_title || '系统')} · ${esc(a.actor)} · ${esc(a.kind)}</div></div>
+    <div class="time">${esc(clockTime(a.at))}</div></div>`).join('') || '<div class="empty">暂无活动</div>';
+  return `<div class="page"><div class="page-head"><div><h1 class="page-title">活动<span class="grad">审计</span></h1><div class="page-sub">最近 100 条全链路事件</div></div></div>
+    <div class="glass act-list" style="padding:10px 14px;max-height:none">${rows}</div></div>`;
+}
+
+// ---------- 任务抽屉 ----------
+
+function renderDrawer() {
+  const wrap = document.getElementById('drawerWrap');
+  if (!S.drawerId) { wrap.className = ''; wrap.innerHTML = ''; return; }
+  const d = S.detail;
+  if (!d) { wrap.className = 'open'; wrap.innerHTML = `<div class="drawer-mask" data-act="close-drawer"></div><div class="drawer"><div class="empty">加载中…</div></div>`; return; }
+  const t = d.task;
+  const tabs = [['overview', '概览'], ['runs', `运行 ${d.runs.length}`], ['events', `事件 ${d.events.length}`], ['handoff', `交接包 ${d.handoffs.length}`], ['approvals', `审批 ${d.approvals.length}`]];
+  let body = '';
+  if (S.drawerTab === 'overview') body = drawerOverview(d);
+  else if (S.drawerTab === 'runs') body = drawerRuns(d);
+  else if (S.drawerTab === 'events') body = drawerEvents(d);
+  else if (S.drawerTab === 'handoff') body = drawerHandoffs(d);
+  else body = drawerApprovals(d);
+
+  const st = t.status;
+  const activeRun = d.runs.find((r) => ['starting', 'running', 'waiting_approval', 'verifying'].includes(r.status));
+  let acts = '';
+  if (st === 'todo' || st === 'ready') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 派发</button>`;
+  if (st === 'blocked') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
+  if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
+  if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
+  if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
+
+  wrap.className = 'open';
+  wrap.innerHTML = `<div class="drawer-mask" data-act="close-drawer"></div>
+  <div class="drawer">
+    <div class="drawer-head">
+      <div class="drawer-top"><h2>${esc(t.title)}</h2><button class="xbtn" data-act="close-drawer">${IC.x}</button></div>
+      <div class="drawer-id">${statusPill(st)}<span>${esc(t.id)}</span><span>·</span><span>${ROLE_ICON[t.role_id] || '🤖'} ${esc(t.role_name || '')}</span><span>·</span><span>沙箱 ${esc(t.sandbox || '')}</span></div>
+      <div class="drawer-actions">${acts}</div>
+    </div>
+    <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${S.drawerTab === k ? 'on' : ''}" data-act="drawer-tab" data-tab="${k}">${l}</button>`).join('')}</div>
+    <div class="drawer-body">${body}</div>
+  </div>`;
+}
+
+function drawerOverview(d) {
+  const t = d.task;
+  const acceptance = t.acceptance || [];
+  const latest = d.handoffs[0];
+  return `
+    ${t.blocker_reason ? `<div class="alert red">${IC.alert} 阻塞原因：${esc(t.blocker_reason)}</div>` : ''}
+    <div class="sect"><h4>任务简报</h4><div class="box prose">${esc(t.spec_md || '（未填写简报）')}</div></div>
+    <div class="sect"><h4>验收标准</h4>
+      ${acceptance.length ? acceptance.map((a) => `<div class="check"><span class="bx ${t.status === 'done' ? 'on' : ''}">${t.status === 'done' ? '✓' : ''}</span><span>${esc(a)}</span></div>`).join('') : '<div class="page-sub">未列验收标准</div>'}
+    </div>
+    <div class="sect"><h4>验证命令</h4><div class="box prose mono">${esc(t.verify_cmd || '（未指定，派发时回落到项目 test_cmd）')}</div></div>
+    <div class="sect"><h4>上下文包</h4>${d.context_packs.length ? `<div class="box" style="font-size:12.5px;color:var(--fg-2)">第 ${d.context_packs[0].version} 版 · 约 ${fmtNum(d.context_packs[0].token_est)} tokens · 注入记忆 ${(d.context_packs[0].memory_ids || []).length} 条<br/><span style="font-family:var(--mono);font-size:11px;color:var(--muted)">${esc(JSON.stringify(d.context_packs[0].sections))}</span></div>` : '<div class="page-sub">每次派发时为该次尝试生成一个上下文包，记录注入了哪些记忆。</div>'}</div>
+    ${latest ? `<div class="sect"><h4>最近交接包</h4><div class="box"><div class="prose">${esc(latest.summary_md || '（无摘要）')}</div></div></div>` : ''}`;
+}
+
+function drawerRuns(d) {
+  if (!d.runs.length) return '<div class="empty">还没有运行记录</div>';
+  return d.runs.map((r) => `<div class="run-item">
+    <div class="rt">${r.status === 'succeeded' ? '<span class="chip lime">成功</span>' : r.status === 'failed' ? '<span class="chip red">失败</span>' : r.status === 'interrupted' ? '<span class="chip amber">已中断</span>' : `<span class="chip cyan">${esc(RUN_STATUS[r.status] || r.status)}</span>`}
+      <span>第 ${r.attempt} 次尝试</span><span class="chip mono" style="margin-left:auto">${esc(r.id)}</span></div>
+    <div class="rm"><span>开始 ${esc(clockTime(r.started_at))}</span>${r.ended_at ? `<span>耗时 ${fmtDuration(r.ended_at - (r.started_at || r.ended_at))}</span>` : ''}<span>in ${fmtNum(r.tokens_in)}</span><span>out ${fmtNum(r.tokens_out)}</span><span>cached ${fmtNum(r.tokens_cached)}</span></div>
+    <div class="rm"><span>分支 ${esc(r.branch || '—')}</span><span>${esc(r.worktree || '')}</span></div>
+    ${r.exit_reason ? `<div class="rm" style="color:var(--fg-2)">${esc(r.exit_reason)}</div>` : ''}
+  </div>`).join('');
+}
+
+function drawerEvents(d) {
+  const evs = [...d.events].reverse();
+  if (!evs.length) return '<div class="empty">暂无事件</div>';
+  return evs.map((e) => `<div class="ev"><span class="ek">${esc(e.kind)}</span><span class="eb">${esc(describeEvent(e.kind, e.payload))}<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-top:2px">${esc(e.actor)} · ${esc(clockTime(e.at))}</div></span></div>`).join('');
+}
+
+function drawerHandoffs(d) {
+  if (!d.handoffs.length) return '<div class="empty">还没有交接包。每次尝试结束都会自动生成一份：改了什么、动了哪些文件、验证结果。</div>';
+  return d.handoffs.map((h) => `<div class="sect">
+    <h4>${esc(h.id)} · ${esc(clockTime(h.created_at))} · 本次上下文 ${fmtNum(h.context_tokens)} tok</h4>
+    <div class="box"><div class="prose">${esc(h.summary_md || '（无摘要）')}</div></div>
+    ${(h.files || []).length ? `<div class="sect" style="margin-top:10px"><h4>改动文件</h4><div class="box prose mono">${esc(h.files.join('\n'))}</div></div>` : ''}
+    ${h.tests && h.tests.cmd ? `<div class="sect" style="margin-top:10px"><h4>验证结果</h4><div class="box"><span class="chip ${h.tests.ok ? 'lime' : 'red'}">${h.tests.ok ? '通过' : `失败 exit ${h.tests.exit}`}</span> <span style="font-family:var(--mono);font-size:11.5px;color:var(--fg-2)">${esc(h.tests.cmd)}</span><div class="prose mono" style="margin-top:8px;font-size:11.5px;color:var(--fg-2)">${esc((h.tests.output || '').slice(-800))}</div></div></div>` : ''}
+    <div style="margin-top:10px"><button class="btn sm" data-act="handoff-to-memory" data-id="${esc(h.id)}">${IC.brain} 存为记忆候选</button></div>
+  </div>`).join('');
+}
+
+function drawerApprovals(d) {
+  if (!d.approvals.length) return '<div class="empty">这个任务还没有审批记录</div>';
+  return d.approvals.map((a) => `<div class="appr" style="border-color:${a.status === 'pending' ? 'rgba(251,191,36,.4)' : 'var(--line)'};background:rgba(255,255,255,.02)">
+    <div class="ah"><span class="chip ${a.status === 'pending' ? 'amber' : a.status === 'denied' ? 'red' : 'lime'}">${esc(approvalStatusLabel(a.status))}</span><span class="chip">${esc(a.kind)}</span><span class="chip mono">${esc(a.id)}</span><span style="margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)">${esc(clockTime(a.created_at))}</span></div>
+    <pre>${esc(summarizeApproval(a.kind, a.request))}</pre>
+    ${a.status === 'pending' ? `<div class="aa"><button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">允许一次</button><button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">拒绝</button></div>` : ''}
+  </div>`).join('');
+}
+
+// ---------- 弹窗 ----------
+
+function closeModal() { S.modal = null; const w = document.getElementById('modalWrap'); w.className = ''; w.innerHTML = ''; }
+
+function openModal(html) {
+  const w = document.getElementById('modalWrap');
+  w.className = 'open';
+  w.innerHTML = html;
+  const first = w.querySelector('input,textarea,select');
+  if (first) setTimeout(() => first.focus(), 30);
+}
+
+function openProjectModal() {
+  openModal(`<form class="modal" data-form="project">
+    <h3>登记项目</h3><div class="msub">绑定一个本地 git 仓库。任务会在独立 worktree 里跑，不会弄脏主工作区。</div>
+    <div class="field"><label>项目名称</label><input class="inp" name="name" placeholder="例如：cloudpivot" required /></div>
+    <div class="field"><label>仓库路径 <span class="hint">本地 git 仓库绝对路径</span></label><input class="inp" name="repo_path" placeholder="/Users/…/repo" required /></div>
+    <div class="field"><label>一句话描述</label><input class="inp" name="description" placeholder="可选" /></div>
+    <div class="form-row">
+      <div class="field"><label>构建命令</label><input class="inp" name="build_cmd" placeholder="可选，如 pnpm build" /></div>
+      <div class="field"><label>默认验证命令</label><input class="inp" name="test_cmd" placeholder="可选，如 cargo test" /></div>
+    </div>
+    <div class="field"><label>项目规约 <span class="hint">会注入每次任务上下文</span></label><textarea class="inp" name="conventions_md" rows="3" placeholder="代码风格、禁区、常用命令…"></textarea></div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">登记项目</button></div>
+  </form>`);
+}
+
+function openTaskModal(parentId = '') {
+  const roleOpts = (S.roles || []).map((r) => `<option value="${esc(r.id)}" ${r.id === 'role-dev' ? 'selected' : ''}>${ROLE_ICON[r.id] || '🤖'} ${esc(r.name)}</option>`).join('');
+  const parentOpts = `<option value="">（无，顶层任务）</option>` + sortTasksByTree(S.tasks).filter((t) => t.status !== 'done' && t.status !== 'cancelled').map((t) => `<option value="${esc(t.id)}" ${t.id === parentId ? 'selected' : ''}>${esc(t.title)}</option>`).join('');
+  openModal(`<form class="modal" data-form="task">
+    <h3>新建任务</h3><div class="msub">写清简报与验收标准；派发时自动生成上下文包并开独立 worktree。</div>
+    <div class="field"><label>标题</label><input class="inp" name="title" placeholder="动宾结构，例如：修复登录页刷新丢状态" required /></div>
+    <div class="form-row">
+      <div class="field"><label>父任务 <span class="hint">可选</span></label><select class="inp" name="parent_id">${parentOpts}</select></div>
+      <div class="field"><label>角色</label><select class="inp" name="role_id">${roleOpts}</select></div>
+    </div>
+    <div class="field"><label>任务简报</label><textarea class="inp" name="spec_md" rows="4" placeholder="背景、要改什么、约束…"></textarea></div>
+    <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3" placeholder="构建通过&#10;单测全绿&#10;页面可打开"></textarea></div>
+    <div class="form-row">
+      <div class="field"><label>验证命令 <span class="hint">可选，覆盖项目默认</span></label><input class="inp mono" name="verify_cmd" placeholder="如 cargo test --lib" /></div>
+      <div class="field"><label>初始状态</label><select class="inp" name="status"><option value="todo">待办</option><option value="ready">就绪</option></select></div>
+    </div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">创建任务</button></div>
+  </form>`);
+}
+
+function openMemoryModal(prefill = {}) {
+  openModal(`<form class="modal" data-form="memory">
+    <h3>${prefill.title ? '存为记忆候选' : '新记忆'}</h3><div class="msub">先进候选区；在记忆库采纳后才进入后续任务的上下文包。</div>
+    <div class="form-row">
+      <div class="field"><label>类型</label><select class="inp" name="kind">${Object.entries({ pitfall: '坑点', convention: '规约', decision: '决策', fact: '事实', api: '接口', lesson: '教训' }).map(([k, l]) => `<option value="${k}" ${k === (prefill.kind || 'lesson') ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>标题</label><input class="inp" name="title" value="${esc(prefill.title || '')}" required /></div>
+    </div>
+    <div class="field"><label>内容</label><textarea class="inp" name="content" rows="7" required>${esc(prefill.content || '')}</textarea></div>
+    <input type="hidden" name="task_id" value="${esc(prefill.task_id || '')}" />
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">存入候选区</button></div>
+  </form>`);
+}
+
+function openRejectModal(taskId) {
+  openModal(`<form class="modal" data-form="reject">
+    <h3>打回任务</h3><div class="msub">说明哪里不合格，任务会进入阻塞队列，可以重新派发继续修。</div>
+    <div class="field"><label>打回原因</label><textarea class="inp" name="note" rows="4" required placeholder="例如：单测虽然过了，但页面文案没按设计改"></textarea></div>
+    <input type="hidden" name="task_id" value="${esc(taskId)}" />
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn danger" type="submit">确认打回</button></div>
+  </form>`);
+}
+
+async function submitForm(form) {
+  const f = form.dataset.form;
+  const fd = new FormData(form);
+  const g = (k) => String(fd.get(k) ?? '').trim();
+  if (f === 'project') {
+    const r = await inv('create_project', { name: g('name'), repo_path: g('repo_path'), description: g('description'), build_cmd: g('build_cmd'), test_cmd: g('test_cmd'), conventions_md: g('conventions_md') });
+    S.projects = await inv('list_projects');
+    S.projectId = r.id;
+    localStorage.setItem('flc.project', r.id);
+    closeModal(); toast('项目已登记', 'ok');
+    S.page = 'board';
+    await tick();
+  } else if (f === 'task') {
+    const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
+    await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), status: g('status') });
+    closeModal(); toast('任务已创建', 'ok');
+    await tick();
+  } else if (f === 'memory') {
+    await inv('add_memory', { scope: 'project', scope_id: S.projectId, kind: g('kind'), title: g('title'), content: g('content'), status: 'candidate', source_run_id: '' });
+    closeModal(); toast('已存入候选记忆', 'ok');
+    S.memFilter = 'candidate';
+    await tick();
+  } else if (f === 'reject') {
+    await inv('review_task', { task_id: g('task_id'), pass: false, note: g('note') });
+    closeModal(); toast('已打回', 'ok');
+    await tick();
+  }
+}
+
+// ---------- 动作 ----------
+
+async function act(name, el, ev) {
+  if (ev) ev.preventDefault();
+  const id = el.dataset.id || '';
+  switch (name) {
+    case 'nav': S.page = el.dataset.page; S.memFilter = S.memFilter || 'candidate'; await tick(); break;
+    case 'refresh': el.classList.add('spin'); await tick(); setTimeout(() => el.classList.remove('spin'), 800); break;
+    case 'new-project': openProjectModal(); break;
+    case 'new-task': openTaskModal(); break;
+    case 'new-memory': openMemoryModal(); break;
+    case 'close-modal': closeModal(); break;
+    case 'open-task': S.drawerId = id; S.drawerTab = 'overview'; S.detail = null; try { S.detail = await inv('task_detail', { task_id: id }); renderDrawer(); } catch (e) { toast(e.message || String(e), 'err'); } break;
+    case 'close-drawer': S.drawerId = null; S.detail = null; renderDrawer(); break;
+    case 'drawer-tab': S.drawerTab = el.dataset.tab; renderDrawer(); break;
+    case 'dispatch': {
+      el.disabled = true;
+      try { await inv('dispatch_task', { task_id: id }); toast('已派发', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); el.disabled = false; }
+      break;
+    }
+    case 'interrupt': {
+      if (!confirm('确定中断当前运行？任务会进入阻塞，可重新派发。')) break;
+      try { await inv('interrupt_run', { run_id: el.dataset.run }); toast('已发送中断请求', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'approve': {
+      el.disabled = true;
+      try { await inv('approve_approval', { approval_id: id, decision: el.dataset.decision }); toast('审批已提交', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); el.disabled = false; }
+      break;
+    }
+    case 'accept': {
+      try { await inv('review_task', { task_id: id, pass: true, note: '' }); toast('已验收通过', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'reject': openRejectModal(id); break;
+    case 'cancel-task': {
+      if (!confirm('取消这个任务？未完成的子任务会一起取消。')) break;
+      try { await inv('cancel_task', { task_id: id }); toast('已取消', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'mem-status': {
+      try { await inv('set_memory_status', { id, status: el.dataset.status }); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'mem-filter': S.memFilter = el.dataset.f; renderMain(); break;
+    case 'handoff-to-memory': {
+      const h = (S.detail?.handoffs || []).find((x) => x.id === id);
+      if (!h) break;
+      const files = (h.files || []).join('\n');
+      const content = `${h.summary_md || ''}${files ? `\n\n改动文件：\n${files}` : ''}`;
+      openMemoryModal({ kind: 'lesson', title: `任务「${S.detail.task.title}」交接`, content, task_id: S.detail.task.id });
+      break;
+    }
+  }
+}
+
+// ---------- 事件绑定 ----------
+
+function bind() {
+  document.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    act(el.dataset.act, el, e);
+  });
+  document.addEventListener('submit', async (e) => {
+    const f = e.target;
+    if (!f.dataset || !f.dataset.form) return;
+    e.preventDefault();
+    try { await submitForm(f); } catch (err) { toast(String(err), 'err'); }
+  });
+  document.addEventListener('change', async (e) => {
+    if (e.target.id === 'projSelect') {
+      S.projectId = e.target.value;
+      localStorage.setItem('flc.project', S.projectId);
+      await tick();
+    } else if (e.target.id === 'autoToggle') {
+      try { await inv('set_auto_dispatch', { on: e.target.checked }); toast(e.target.checked ? '自动派发已开' : '自动派发已关', 'ok'); await tick(); } catch (err) { toast(String(err), 'err'); }
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (S.modal) { closeModal(); return; }
+      if (S.drawerId) { S.drawerId = null; S.detail = null; renderDrawer(); }
+    }
+  });
+  // 实时流：监听 Rust 事件
+  try {
+    tauri().event.listen('flc-event', (e) => {
+      const p = e.payload || {};
+      if (p.type === 'delta' && S.boot?.active_run && p.run_id === S.boot.active_run.id) {
+        if (S.live.runId !== p.run_id) { S.live.runId = p.run_id; S.live.text = ''; }
+        S.live.text += p.delta || '';
+        if (S.live.text.length > 60000) S.live.text = S.live.text.slice(-40000);
+        updateLiveFeed();
+      } else if (['dispatch', 'task_status', 'run_finished', 'approval', 'approval_done'].includes(p.type)) {
+        setTimeout(() => tick(), 150);
+      }
+    });
+  } catch (e) { console.warn('event listen failed', e); }
+}
+
+// ---------- 启动 ----------
+
+async function init() {
+  bind();
+  try {
+    await refreshBoot();
+    S.projects = await inv('list_projects');
+    S.roles = await inv('list_roles');
+    const saved = localStorage.getItem('flc.project');
+    S.projectId = S.projects.find((p) => p.id === saved)?.id || S.projects[0]?.id || null;
+    S.page = S.projects.length ? 'overview' : 'overview';
+    await refreshPageData();
+    renderChrome(); renderMain();
+  } catch (e) {
+    document.getElementById('main').innerHTML = `<div class="onboard"><h1>初始化失败</h1><p>${esc(e.message || e)}</p></div>`;
+    return;
+  }
+  setInterval(() => tick(), 2200);
+  setInterval(() => {
+    const el = document.getElementById('elapsed');
+    const ar = S.boot?.active_run;
+    if (el && ar && ar.started_at) el.textContent = fmtDuration(Math.max(0, Date.now() / 1000 - ar.started_at));
+    if (S.live.runId && S.boot?.active_run && S.live.runId !== S.boot.active_run.id) { S.live = { runId: null, text: '' }; }
+  }, 1000);
+  startStars();
+}
+
+// 星尘背景
+function startStars() {
+  const cv = document.getElementById('stars');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  let w, h, stars = [];
+  const resize = () => {
+    w = cv.width = window.innerWidth * Math.min(devicePixelRatio, 2);
+    h = cv.height = window.innerHeight * Math.min(devicePixelRatio, 2);
+    stars = Array.from({ length: 90 }, () => ({ x: Math.random() * w, y: Math.random() * h, r: Math.random() * 1.3 + 0.2, s: Math.random() * 0.25 + 0.05, a: Math.random() * 0.6 + 0.15, p: Math.random() * Math.PI * 2 }));
+  };
+  resize();
+  window.addEventListener('resize', resize);
+  const loop = (t) => {
+    ctx.clearRect(0, 0, w, h);
+    for (const s of stars) {
+      s.y -= s.s;
+      if (s.y < -5) { s.y = h + 5; s.x = Math.random() * w; }
+      const a = s.a * (0.65 + 0.35 * Math.sin(t / 1400 + s.p));
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r * Math.min(devicePixelRatio, 2), 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(180, 210, 255, ${a})`;
+      ctx.fill();
+    }
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+}
+
+init();

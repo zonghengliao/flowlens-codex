@@ -1,0 +1,331 @@
+// FlowLens Codex · Tauri 入口与 IPC 命令
+pub mod codex;
+pub mod db;
+pub mod engine;
+
+use engine::Engine;
+use serde_json::{json, Value};
+use tauri::{Manager, State};
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+#[tauri::command]
+fn app_bootstrap(state: State<Engine>) -> Value {
+    state.bootstrap()
+}
+
+#[tauri::command]
+fn list_projects(state: State<Engine>) -> Value {
+    state.projects()
+}
+
+#[tauri::command]
+fn create_project(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.create_project(&payload)
+}
+
+#[tauri::command]
+fn list_roles(state: State<Engine>) -> Value {
+    state.roles()
+}
+
+#[tauri::command]
+fn list_tasks(state: State<Engine>, payload: Value) -> Value {
+    state.tasks(&s(&payload, "project_id"))
+}
+
+#[tauri::command]
+fn create_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.create_task(&payload)
+}
+
+#[tauri::command]
+fn task_detail(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.task_detail(&s(&payload, "task_id"))
+}
+
+#[tauri::command]
+fn dispatch_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    let run_id = state.dispatch(&s(&payload, "task_id"))?;
+    Ok(json!({"run_id": run_id}))
+}
+
+#[tauri::command]
+fn interrupt_run(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.interrupt(&s(&payload, "run_id"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn approve_approval(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.approve(&s(&payload, "approval_id"), &s(&payload, "decision"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn review_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.review_task(
+        &s(&payload, "task_id"),
+        payload
+            .get("pass")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        &s(&payload, "note"),
+    )?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn cancel_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.cancel_task(&s(&payload, "task_id"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn list_approvals(state: State<Engine>, payload: Value) -> Value {
+    state.approvals(
+        payload
+            .get("pending_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+fn list_memories(state: State<Engine>, payload: Value) -> Value {
+    let pid = s(&payload, "project_id");
+    let st = s(&payload, "status");
+    state.memories(
+        if pid.is_empty() {
+            None
+        } else {
+            Some(pid.as_str())
+        },
+        if st.is_empty() {
+            None
+        } else {
+            Some(st.as_str())
+        },
+    )
+}
+
+#[tauri::command]
+fn add_memory(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.add_memory(&payload)
+}
+
+#[tauri::command]
+fn set_memory_status(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.set_memory_status(&s(&payload, "id"), &s(&payload, "status"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn save_handoff_memory(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.save_handoff_as_memory(
+        &s(&payload, "task_id"),
+        &s(&payload, "kind"),
+        &s(&payload, "title"),
+        &s(&payload, "content"),
+    )
+}
+
+#[tauri::command]
+fn list_runs(state: State<Engine>, payload: Value) -> Value {
+    state.runs(payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(30))
+}
+
+#[tauri::command]
+fn recent_activity(state: State<Engine>, payload: Value) -> Value {
+    state.recent_activity(payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(40))
+}
+
+#[tauri::command]
+fn set_auto_dispatch(state: State<Engine>, payload: Value) {
+    state.set_auto_dispatch(payload.get("on").and_then(|v| v.as_bool()).unwrap_or(false));
+}
+
+#[tauri::command]
+fn audit_log(state: State<Engine>, payload: Value) -> Value {
+    state.audit_log(payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(60))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let eng = Engine::new(Some(app.handle().clone()))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            app.manage(eng);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_bootstrap,
+            list_projects,
+            create_project,
+            list_roles,
+            list_tasks,
+            create_task,
+            task_detail,
+            dispatch_task,
+            interrupt_run,
+            approve_approval,
+            review_task,
+            cancel_task,
+            list_approvals,
+            list_memories,
+            add_memory,
+            set_memory_status,
+            save_handoff_memory,
+            list_runs,
+            recent_activity,
+            set_auto_dispatch,
+            audit_log
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running FlowLens Codex");
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::db;
+    use crate::engine::Engine;
+    use rusqlite::Connection;
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        // FLC_DATA_DIR 是进程级环境变量，测试必须串行：每个测试开头持有 guard 至极末
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mem_engine() -> (Engine, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("flc-test-{}", db::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("FLC_DATA_DIR", &dir);
+        let eng = Engine::new(None).unwrap();
+        (eng, dir)
+    }
+
+    #[test]
+    fn schema_and_roles_seeded() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let roles = eng.roles();
+        assert_eq!(roles.as_array().unwrap().len(), 5);
+        let c = eng.db.lock().unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='tasks'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_requires_title_and_project() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        assert!(eng
+            .create_task(&serde_json::json!({"project_id":"x","title":""}))
+            .is_err());
+        assert!(eng
+            .create_task(&serde_json::json!({"project_id":"nope","title":"a"}))
+            .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn memory_lifecycle_candidate_to_active() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let m = eng.add_memory(&serde_json::json!({"scope":"project","scope_id":"p1","kind":"pitfall","title":"坑","content":"不要用 X"})).unwrap();
+        let id = m["id"].as_str().unwrap();
+        assert_eq!(
+            eng.memories(Some("p1"), Some("candidate"))
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        eng.set_memory_status(id, "active").unwrap();
+        assert_eq!(
+            eng.memories(Some("p1"), Some("active"))
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(eng.set_memory_status(id, "bogus").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn review_requires_review_state_and_reject_needs_note() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let p = eng
+            .create_project(&serde_json::json!({"name":"p","repo_path":repo.to_string_lossy()}))
+            .unwrap();
+        let t = eng
+            .create_task(&serde_json::json!({"project_id":p["id"],"title":"t1"}))
+            .unwrap();
+        assert!(eng
+            .review_task(t["id"].as_str().unwrap(), true, "")
+            .is_err());
+        let c = eng.db.lock().unwrap();
+        c.execute(
+            "UPDATE tasks SET status='review' WHERE id=?",
+            rusqlite::params![t["id"].as_str().unwrap()],
+        )
+        .unwrap();
+        drop(c);
+        assert!(eng
+            .review_task(t["id"].as_str().unwrap(), false, "")
+            .is_err());
+        eng.review_task(t["id"].as_str().unwrap(), true, "ok")
+            .unwrap();
+        let det = eng.task_detail(t["id"].as_str().unwrap()).unwrap();
+        assert_eq!(det["task"]["status"], "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn project_rejects_non_git_path() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let not_repo = dir.join("plain");
+        std::fs::create_dir_all(&not_repo).unwrap();
+        assert!(eng
+            .create_project(&serde_json::json!({"name":"p","repo_path":not_repo.to_string_lossy()}))
+            .is_err());
+        assert!(!db::is_git_repo("/definitely/not/here"));
+        let _ = Connection::open_in_memory().is_ok();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ids_do_not_collide_in_a_burst() {
+        // 连开 2000 个 id（同一秒内）不重号；前缀 + 长度 ≤ 20（worktree 目录名要用完整 id）
+        let mut got = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            let id = db::new_id("tsk");
+            assert!(id.len() <= 20, "id 过长: {id}");
+            assert!(got.insert(id.clone()), "id 撞号: {id}");
+        }
+    }
+}

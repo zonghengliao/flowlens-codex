@@ -1,0 +1,11 @@
+# macOS 27 / Xcode 27 ld-27200 lays out the LINKEDIT string pool of proc-macro
+# dylibs at 4 (mod 8); dyld rejects those with "mis-aligned LINKEDIT string
+# pool", and cargo reports `can't find crate for `<x>_derive``.
+# scripts/linkwrap.py wraps the real linker and re-roots the string table
+# when that happens. Only Darwin targets use it; Windows/Linux builds are
+# untouched.
+[target.aarch64-apple-darwin]
+linker = "scripts/linkwrap.py"
+
+[target.x86_64-apple-darwin]
+linker = "scripts/linkwrap.py"

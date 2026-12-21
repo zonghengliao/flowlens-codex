@@ -1,0 +1,604 @@
+// FlowLens Codex · Codex app-server 适配层（JSON-RPC v2 over stdio）
+// 一个 run 对应一个 app-server 进程：握手 → thread/start → turn/start → 流式事件 → 审批回传 → turn/completed
+use crate::db::{self, new_id, now};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+pub enum Signal {
+    TurnDone(Value),
+    Broken(String),
+}
+
+pub struct SessionInner {
+    pub run_id: String,
+    pub task_id: String,
+    pub stdin: Mutex<ChildStdin>,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>,
+    next_id: AtomicU64,
+    pub thread_id: Mutex<Option<String>>,
+    pub turn_id: Mutex<Option<String>>,
+    pub signal_tx: Mutex<Option<mpsc::Sender<Signal>>>,
+    approvals: Mutex<HashMap<String, mpsc::Sender<String>>>,
+    db: Arc<Mutex<Connection>>,
+    app: Option<tauri::AppHandle>,
+    child: Mutex<Option<Child>>,
+}
+
+#[derive(Clone)]
+pub struct CodexSession {
+    pub inner: Arc<SessionInner>,
+    pub run_id: String,
+}
+
+pub struct SpawnArgs {
+    pub run_id: String,
+    pub task_id: String,
+    pub db: Arc<Mutex<Connection>>,
+    pub app: Option<tauri::AppHandle>,
+    pub signal_tx: mpsc::Sender<Signal>,
+}
+
+fn emit(app: &Option<tauri::AppHandle>, payload: Value) {
+    use tauri::Emitter;
+    if let Some(a) = app {
+        let _ = a.emit("flc-event", payload);
+    }
+}
+
+fn item_brief(item: &Value) -> Value {
+    let ty = item
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let mut out = json!({ "item_id": item.get("id").cloned().unwrap_or(Value::Null), "type": ty, "status": item.get("status").cloned().unwrap_or(Value::Null) });
+    match ty {
+        "agentMessage" => {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                out["text"] = json!(t.chars().take(6000).collect::<String>());
+            }
+        }
+        "commandExecution" => {
+            out["command"] = item.get("command").cloned().unwrap_or(Value::Null);
+            if let Some(o) = item.get("aggregatedOutput").and_then(|v| v.as_str()) {
+                out["output"] = json!(o
+                    .chars()
+                    .rev()
+                    .take(2000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>());
+            }
+            out["exit_code"] = item.get("exitCode").cloned().unwrap_or(Value::Null);
+        }
+        "fileChange" | "mcpToolCall" | "reasoning" => {
+            let s = item.to_string();
+            out["detail"] = json!(s.chars().take(1200).collect::<String>());
+        }
+        "userMessage" => {}
+        _ => {
+            let s = item.to_string();
+            out["detail"] = json!(s.chars().take(600).collect::<String>());
+        }
+    }
+    out
+}
+
+pub fn spawn(args: SpawnArgs) -> Result<CodexSession, String> {
+    let mut cmd = Command::new("codex");
+    cmd.arg("app-server");
+    // 可选：FLC_CODEX_ARGS 透传额外参数（例如 "-c model_provider=deepseek -c model=deepseek-v4.1-flash"）
+    if let Ok(extra) = std::env::var("FLC_CODEX_ARGS") {
+        for a in extra.split_whitespace() {
+            cmd.arg(a);
+        }
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
+    let stdin = child.stdin.take().ok_or("无法取得 app-server stdin")?;
+    let stdout = child.stdout.take().ok_or("无法取得 app-server stdout")?;
+    let pid = child.id() as i64;
+    let inner = Arc::new(SessionInner {
+        run_id: args.run_id.clone(),
+        task_id: args.task_id.clone(),
+        stdin: Mutex::new(stdin),
+        pending: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+        thread_id: Mutex::new(None),
+        turn_id: Mutex::new(None),
+        signal_tx: Mutex::new(Some(args.signal_tx)),
+        approvals: Mutex::new(HashMap::new()),
+        db: args.db.clone(),
+        app: args.app.clone(),
+        child: Mutex::new(Some(child)),
+    });
+    {
+        let dbc = args.db.lock().map_err(|_| "db lock")?;
+        let _ = dbc.execute(
+            "UPDATE task_runs SET pid=? WHERE id=?",
+            params![pid, args.run_id],
+        );
+    }
+    let reader_inner = inner.clone();
+    std::thread::spawn(move || read_loop(reader_inner, stdout));
+    Ok(CodexSession {
+        inner,
+        run_id: args.run_id,
+    })
+}
+
+fn read_loop(inner: Arc<SessionInner>, stdout: std::process::ChildStdout) {
+    let reader = BufReader::new(stdout);
+    let mut items: HashMap<String, Value> = HashMap::new();
+    let mut last_agent_text = String::new();
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                fail_all(&inner, &format!("读取 app-server 输出失败: {e}"));
+                break;
+            }
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let method = msg
+            .get("method")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string());
+        let id = msg.get("id").cloned();
+
+        // 服务端 → 客户端请求（审批等）
+        if let (Some(m), Some(idv)) = (&method, &id) {
+            if !msg.get("result").is_some()
+                && !msg.get("error").is_some()
+                && m.ends_with("requestApproval")
+            {
+                handle_approval_request(
+                    &inner,
+                    idv.clone(),
+                    m,
+                    msg.get("params").cloned().unwrap_or(Value::Null),
+                );
+                continue;
+            }
+            if m == "item/tool/requestUserInput" {
+                // 本版本暂不支持交互式提问：明确拒绝，避免挂死
+                if let Some(n) = idv.as_u64() {
+                    write_raw(
+                        &inner,
+                        json!({"jsonrpc":"2.0","id":n,"error":{"code":-32601,"message":"FlowLens Codex 暂不支持 requestUserInput"}}),
+                    );
+                }
+                continue;
+            }
+            if idv.is_number() {
+                if let Some(n) = idv.as_u64() {
+                    write_raw(&inner, json!({"jsonrpc":"2.0","id":n,"result":{}}));
+                }
+                continue;
+            }
+        }
+
+        // 响应
+        if id.is_some() && (msg.get("result").is_some() || msg.get("error").is_some()) {
+            if let Some(n) = id.and_then(|v| v.as_u64()) {
+                let res = if let Some(err) = msg.get("error") {
+                    Err(format!("rpc error: {err}"))
+                } else {
+                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                };
+                if let Some(tx) = inner.pending.lock().unwrap().remove(&n) {
+                    let _ = tx.send(res);
+                }
+            }
+            continue;
+        }
+
+        // 通知
+        let m = match method {
+            Some(m) => m,
+            None => continue,
+        };
+        let p = msg.get("params").cloned().unwrap_or(Value::Null);
+        match m.as_str() {
+            "item/agentMessage/delta" => {
+                emit(
+                    &inner.app,
+                    json!({"type":"delta","run_id":inner.run_id,"task_id":inner.task_id,"item_id":p.get("itemId").cloned().unwrap_or(Value::Null),"delta":p.get("delta").cloned().unwrap_or(Value::Null)}),
+                );
+            }
+            "item/started" | "item/completed" => {
+                if let Some(item) = p.get("item") {
+                    let key = item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{}#{}",
+                                item.get("type").and_then(|v| v.as_str()).unwrap_or("item"),
+                                items.len()
+                            )
+                        });
+                    let mut merged = items.get(&key).cloned().unwrap_or(json!({}));
+                    if let (Some(dst), Some(src)) = (merged.as_object_mut(), item.as_object()) {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if m == "item/completed" {
+                        if let Some(o) = merged.as_object_mut() {
+                            if !o.contains_key("status")
+                                || o.get("status").map(|v| v.is_null()).unwrap_or(false)
+                            {
+                                o.insert("status".into(), json!("completed"));
+                            }
+                        }
+                    }
+                    if merged.get("type").and_then(|v| v.as_str()) == Some("agentMessage") {
+                        if let Some(t) = merged.get("text").and_then(|v| v.as_str()) {
+                            if !t.is_empty() {
+                                last_agent_text = t.to_string();
+                            }
+                        }
+                    }
+                    let brief = item_brief(&merged);
+                    let kind_event = if m == "item/completed" {
+                        "item"
+                    } else {
+                        "item_started"
+                    };
+                    if let Ok(c) = inner.db.lock() {
+                        db::event(
+                            &c,
+                            Some(&inner.task_id),
+                            Some(&inner.run_id),
+                            kind_event,
+                            "agent",
+                            brief.clone(),
+                        );
+                    }
+                    emit(
+                        &inner.app,
+                        json!({"type":"item","run_id":inner.run_id,"task_id":inner.task_id,"item":brief}),
+                    );
+                    items.insert(key, merged);
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                if let Some(tu) = p.get("tokenUsage") {
+                    let total = tu.get("total").cloned().unwrap_or(json!({}));
+                    let input = total
+                        .get("inputTokens")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let cached = total
+                        .get("cachedInputTokens")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let output = total
+                        .get("outputTokens")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if let Ok(c) = inner.db.lock() {
+                        let _ = c.execute(
+                            "UPDATE task_runs SET tokens_in=?, tokens_out=?, tokens_cached=? WHERE id=?",
+                            params![input, output, cached, inner.run_id],
+                        );
+                    }
+                    if p.get("turnId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                    {
+                        // 以上一次 turn 的累计为最终，简单按通知覆盖即可
+                    }
+                    let t = p.get("turnId").and_then(|v| v.as_str()).unwrap_or("");
+                    if let (Some(tid), Ok(mut g)) = (Some(t), inner.turn_id.lock()) {
+                        if g.is_none() && !tid.is_empty() {
+                            *g = Some(tid.to_string());
+                        }
+                    }
+                }
+            }
+            "turn/completed" => {
+                let turn = p.get("turn").cloned().unwrap_or(Value::Null);
+                if let Some(t) = turn.get("id").and_then(|v| v.as_str()) {
+                    emit(
+                        &inner.app,
+                        json!({"type":"turn_started_marker","run_id":inner.run_id,"task_id":inner.task_id,"turn_id":t}),
+                    );
+                }
+                let snapshot = json!({ "turn": turn, "final_text": last_agent_text });
+                if let Ok(c) = inner.db.lock() {
+                    let _ = c.execute(
+                        "UPDATE task_runs SET thread_id=COALESCE(thread_id, ?) WHERE id=?",
+                        params![inner.thread_id.lock().unwrap().clone(), inner.run_id],
+                    );
+                    db::event(
+                        &c,
+                        Some(&inner.task_id),
+                        Some(&inner.run_id),
+                        "turn",
+                        "agent",
+                        json!({"status": turn.get("status").cloned().unwrap_or(Value::Null), "error": turn.get("error").cloned().unwrap_or(Value::Null)}),
+                    );
+                }
+                emit(
+                    &inner.app,
+                    json!({"type":"turn","run_id":inner.run_id,"task_id":inner.task_id,"turn":turn}),
+                );
+                if let Some(tx) = inner.signal_tx.lock().unwrap().take() {
+                    let _ = tx.send(Signal::TurnDone(snapshot));
+                }
+            }
+            "turn/started" => {
+                if let Some(tid) = p
+                    .get("turn")
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    *inner.turn_id.lock().unwrap() = Some(tid.to_string());
+                }
+                emit(
+                    &inner.app,
+                    json!({"type":"turn_started","run_id":inner.run_id,"task_id":inner.task_id}),
+                );
+            }
+            "error" => {
+                emit(
+                    &inner.app,
+                    json!({"type":"error","run_id":inner.run_id,"task_id":inner.task_id,"error":p}),
+                );
+            }
+            _ => {}
+        }
+    }
+    // 进程结束或 EOF
+    fail_all(&inner, "app-server 连接已断开");
+}
+
+fn fail_all(inner: &Arc<SessionInner>, reason: &str) {
+    inner.pending.lock().unwrap().clear();
+    if let Some(tx) = inner.signal_tx.lock().unwrap().take() {
+        let _ = tx.send(Signal::Broken(reason.to_string()));
+    }
+}
+
+fn handle_approval_request(inner: &Arc<SessionInner>, rpc_id: Value, method: &str, params: Value) {
+    let approval_id = new_id("apr");
+    let kind = if method.contains("command") {
+        "command"
+    } else if method.contains("fileChange") {
+        "file_change"
+    } else if method.contains("network") {
+        "network"
+    } else {
+        "other"
+    };
+    let risk = if kind == "command" { "high" } else { "mid" };
+    let (tx, rx) = mpsc::channel::<String>();
+    inner
+        .approvals
+        .lock()
+        .unwrap()
+        .insert(approval_id.clone(), tx);
+    {
+        if let Ok(c) = inner.db.lock() {
+            let _ = c.execute(
+                "INSERT INTO approvals(id, task_id, run_id, rpc_id, kind, request_json, risk, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![
+                    approval_id,
+                    inner.task_id,
+                    inner.run_id,
+                    rpc_id.as_i64(),
+                    kind,
+                    params.to_string(),
+                    risk,
+                    "pending",
+                    now()
+                ],
+            );
+            db::event(
+                &c,
+                Some(&inner.task_id),
+                Some(&inner.run_id),
+                "approval",
+                "agent",
+                json!({"approval_id": approval_id, "method": method, "kind": kind, "request": params}),
+            );
+        }
+    }
+    emit(
+        &inner.app,
+        json!({"type":"approval","run_id":inner.run_id,"task_id":inner.task_id,"approval_id":approval_id,"kind":kind}),
+    );
+
+    let inner2 = inner.clone();
+    let approval_id2 = approval_id.clone();
+    let method2 = method.to_string();
+    std::thread::spawn(move || {
+        let decision = match rx.recv_timeout(Duration::from_secs(1800)) {
+            Ok(d) => d,
+            Err(_) => "decline".to_string(), // 超时默认拒绝，并暂停任务
+        };
+        inner2.approvals.lock().unwrap().remove(&approval_id2);
+        let status = match decision.as_str() {
+            "accept" => "allowed_once",
+            "acceptForSession" => "allowed_always",
+            "cancel" => "denied",
+            _ => "denied",
+        };
+        if let Ok(c) = inner2.db.lock() {
+            let _ = c.execute(
+                "UPDATE approvals SET status=?, decided_by='human', decided_at=?, note=? WHERE id=?",
+                params![status, now(), if decision == "decline" && status == "denied" { "拒绝" } else { "" }, approval_id2],
+            );
+            db::event(
+                &c,
+                Some(&inner2.task_id),
+                Some(&inner2.run_id),
+                "approval_decision",
+                "human",
+                json!({"approval_id": approval_id2, "decision": decision, "method": method2}),
+            );
+            db::audit(
+                &c,
+                "human",
+                "approval_decision",
+                &approval_id2,
+                json!({"decision": decision, "method": method2}),
+            );
+        }
+        if let Some(n) = rpc_id.as_u64() {
+            write_raw(
+                &inner2,
+                json!({"jsonrpc":"2.0","id":n,"result":{"decision": decision}}),
+            );
+        }
+        emit(
+            &inner2.app,
+            json!({"type":"approval_done","run_id":inner2.run_id,"task_id":inner2.task_id,"approval_id":approval_id2,"decision":decision}),
+        );
+    });
+}
+
+fn write_raw(inner: &Arc<SessionInner>, v: Value) {
+    if let Ok(mut si) = inner.stdin.lock() {
+        let _ = si.write_all(format!("{v}\n").as_bytes());
+        let _ = si.flush();
+    }
+}
+
+impl CodexSession {
+    fn next(&self) -> u64 {
+        self.inner.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn write(&self, v: Value) {
+        write_raw(&self.inner, v);
+    }
+
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_timeout(method, params, Duration::from_secs(90))
+    }
+
+    pub fn request_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let id = self.next();
+        let (tx, rx) = mpsc::channel();
+        self.inner.pending.lock().unwrap().insert(id, tx);
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        match rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            Err(_) => {
+                self.inner.pending.lock().unwrap().remove(&id);
+                Err(format!("等待 {method} 响应超时"))
+            }
+        }
+    }
+
+    pub fn handshake(&self) -> Result<Value, String> {
+        let init = self.request(
+            "initialize",
+            json!({
+                "clientInfo": {"name": "flowlens_codex", "title": "FlowLens Codex", "version": "0.1.0"},
+                "capabilities": {"experimentalApi": true}
+            }),
+        )?;
+        self.write(json!({"jsonrpc":"2.0","method":"initialized"}));
+        Ok(init)
+    }
+
+    pub fn start_thread(&self, params: Value) -> Result<String, String> {
+        let r = self.request("thread/start", params)?;
+        let tid = r
+            .pointer("/thread/id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| format!("thread/start 响应缺少 thread.id: {r}"))?;
+        *self.inner.thread_id.lock().unwrap() = Some(tid.clone());
+        Ok(tid)
+    }
+
+    pub fn start_turn(&self, text: &str) -> Result<String, String> {
+        let tid = self
+            .inner
+            .thread_id
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("线程尚未建立")?;
+        let r = self.request(
+            "turn/start",
+            json!({"threadId": tid, "input": [{"type":"text","text":text}], "effort": "medium"}),
+        )?;
+        let turn_id = r
+            .pointer("/turn/id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if let Some(t) = &turn_id {
+            *self.inner.turn_id.lock().unwrap() = Some(t.clone());
+        }
+        Ok(turn_id.unwrap_or_default())
+    }
+
+    pub fn interrupt(&self) -> Result<Value, String> {
+        let tid = self
+            .inner
+            .thread_id
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("线程尚未建立")?;
+        let turn = self
+            .inner
+            .turn_id
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        self.request("turn/interrupt", json!({"threadId": tid, "turnId": turn}))
+    }
+
+    pub fn respond_approval(&self, approval_id: &str, decision: &str) -> Result<(), String> {
+        let tx = self
+            .inner
+            .approvals
+            .lock()
+            .unwrap()
+            .remove(approval_id)
+            .ok_or_else(|| "审批不存在或已处理".to_string())?;
+        tx.send(decision.to_string())
+            .map_err(|_| "审批通道已关闭".to_string())
+    }
+
+    pub fn kill(&self) {
+        if let Ok(mut g) = self.inner.child.lock() {
+            if let Some(mut ch) = g.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+    }
+}

@@ -1,0 +1,208 @@
+// flc-cli：无界面驱动 FlowLens Codex 引擎（同一 SQLite / 同一派发逻辑），用于冒烟测试与脚本自动化
+use flowlens_codex_lib::engine::Engine;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let eng = match Engine::new(None) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("初始化失败: {e}");
+            std::process::exit(1);
+        }
+    };
+    let r: Result<Value, String> = match cmd {
+        "bootstrap" => Ok(eng.bootstrap()),
+        "project-add" => eng.create_project(&json!({
+            "name": arg(&args, "--name").unwrap_or_default(),
+            "repo_path": arg(&args, "--repo").unwrap_or_default(),
+            "description": arg(&args, "--desc").unwrap_or_default(),
+            "build_cmd": arg(&args, "--build").unwrap_or_default(),
+            "test_cmd": arg(&args, "--test").unwrap_or_default(),
+            "conventions_md": arg(&args, "--conv").unwrap_or_default(),
+        })),
+        "project-list" => Ok(eng.projects()),
+        "roles" => Ok(eng.roles()),
+        "activity" => Ok(eng.recent_activity(
+            arg(&args, "--limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(50),
+        )),
+        "audit" => Ok(eng.audit_log(
+            arg(&args, "--limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(100),
+        )),
+        "auto-dispatch" => {
+            let on = matches!(arg(&args, "--on").as_deref(), Some("1") | Some("true"));
+            eng.set_auto_dispatch(on);
+            Ok(json!({"ok": true, "on": on}))
+        }
+        "interrupt" => eng
+            .interrupt(&arg(&args, "--run").unwrap_or_default())
+            .map(|_| json!({"ok": true})),
+        "cancel" => eng
+            .cancel_task(&arg(&args, "--id").unwrap_or_default())
+            .map(|_| json!({"ok": true})),
+        "memory-status" => eng
+            .set_memory_status(
+                &arg(&args, "--id").unwrap_or_default(),
+                &arg(&args, "--status").unwrap_or_default(),
+            )
+            .map(|_| json!({"ok": true})),
+        "handoff-memory" => eng.save_handoff_as_memory(
+            &arg(&args, "--task").unwrap_or_default(),
+            &arg(&args, "--kind").unwrap_or_else(|| "lesson".into()),
+            &arg(&args, "--title").unwrap_or_default(),
+            &arg(&args, "--content").unwrap_or_default(),
+        ),
+        "task-add" => {
+            let acc: Vec<String> = arg(&args, "--acceptance")
+                .map(|s| s.split('|').map(|x| x.to_string()).collect())
+                .unwrap_or_default();
+            eng.create_task(&json!({
+                "project_id": arg(&args, "--project").unwrap_or_default(),
+                "title": arg(&args, "--title").unwrap_or_default(),
+                "spec_md": arg(&args, "--spec").unwrap_or_default(),
+                "acceptance": acc,
+                "role_id": arg(&args, "--role").unwrap_or_else(|| "role-dev".into()),
+                "verify_cmd": arg(&args, "--verify").unwrap_or_default(),
+                "parent_id": arg(&args, "--parent").unwrap_or_default(),
+                "status": arg(&args, "--status").unwrap_or_else(|| "todo".into()),
+            }))
+        }
+        "task-list" => Ok(eng.tasks(&arg(&args, "--project").unwrap_or_default())),
+        "task" => eng.task_detail(&arg(&args, "--id").unwrap_or_default()),
+        "dispatch" => eng
+            .dispatch(&arg(&args, "--id").unwrap_or_default())
+            .map(|id| json!({"run_id": id})),
+        "run" => {
+            // 单进程内派发 + 等待（dispatch 的会话线程依赖本进程存活）
+            let id = arg(&args, "--id").unwrap_or_default();
+            let timeout = arg(&args, "--timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(900);
+            eng.dispatch(&id).and_then(|run_id| {
+                let start = std::time::Instant::now();
+                loop {
+                    let st = eng.task_detail(&id).map(|d| d["task"]["status"].as_str().unwrap_or("").to_string());
+                    match st {
+                        Ok(s) if s != "running" => return Ok(json!({"run_id": run_id, "status": s, "waited_s": start.elapsed().as_secs()})),
+                        Ok(_) => {
+                            if start.elapsed() > Duration::from_secs(timeout) {
+                                return Err(format!("等待任务 {id} 超时（{timeout}s）"));
+                            }
+                            std::thread::sleep(Duration::from_millis(700));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            })
+        }
+        "run-auto" => {
+            // 派发 + 等待，并在同进程内自动批准挂起的审批（冒烟测试用，会真实走审批回传链路）
+            let id = arg(&args, "--id").unwrap_or_default();
+            let timeout = arg(&args, "--timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(900);
+            eng.dispatch(&id).and_then(|run_id| {
+                let start = std::time::Instant::now();
+                let mut approved = 0u32;
+                loop {
+                    for a in eng.approvals(true).as_array().cloned().unwrap_or_default() {
+                        if let Some(aid) = a["id"].as_str() {
+                            let _ = eng.approve(aid, "accept");
+                            approved += 1;
+                        }
+                    }
+                    let st = eng.task_detail(&id).map(|d| d["task"]["status"].as_str().unwrap_or("").to_string());
+                    match st {
+                        Ok(s) if s != "running" => return Ok(json!({"run_id": run_id, "status": s, "waited_s": start.elapsed().as_secs(), "auto_approved": approved})),
+                        Ok(_) => {
+                            if start.elapsed() > Duration::from_secs(timeout) {
+                                return Err(format!("等待任务 {id} 超时（{timeout}s）"));
+                            }
+                            std::thread::sleep(Duration::from_millis(700));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            })
+        }
+        "wait" => {
+            let id = arg(&args, "--id").unwrap_or_default();
+            let timeout = arg(&args, "--timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(900);
+            let start = std::time::Instant::now();
+            loop {
+                let st = eng
+                    .task_detail(&id)
+                    .map(|d| d["task"]["status"].as_str().unwrap_or("").to_string());
+                match st {
+                    Ok(s) if s != "running" => {
+                        break Ok(json!({"status": s, "waited_s": start.elapsed().as_secs()}))
+                    }
+                    Ok(_) => {
+                        if start.elapsed() > Duration::from_secs(timeout) {
+                            break Err(format!(
+                                "等待任务 {id} 超时（{timeout}s），当前仍为 running"
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(700));
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+        }
+        "approve" => eng
+            .approve(
+                &arg(&args, "--approval").unwrap_or_default(),
+                &arg(&args, "--decision").unwrap_or_else(|| "accept".into()),
+            )
+            .map(|_| json!({"ok": true})),
+        "approvals" => Ok(eng.approvals(args.iter().any(|a| a == "--pending"))),
+        "review" => {
+            let pass = args.iter().any(|a| a == "--pass");
+            eng.review_task(
+                &arg(&args, "--id").unwrap_or_default(),
+                pass,
+                &arg(&args, "--note").unwrap_or_default(),
+            )
+            .map(|_| json!({"ok": true}))
+        }
+        "memory-add" => eng.add_memory(&json!({
+            "scope": arg(&args, "--scope").unwrap_or_else(|| "project".into()),
+            "scope_id": arg(&args, "--project").unwrap_or_default(),
+            "kind": arg(&args, "--kind").unwrap_or_else(|| "pitfall".into()),
+            "title": arg(&args, "--title").unwrap_or_default(),
+            "content": arg(&args, "--content").unwrap_or_default(),
+            "status": arg(&args, "--status").unwrap_or_else(|| "candidate".into()),
+            "source_run_id": arg(&args, "--source-run").unwrap_or_default(),
+        })),
+        "memories" => Ok(eng.memories(
+            arg(&args, "--project").as_deref(),
+            arg(&args, "--status").as_deref(),
+        )),
+        "runs" => Ok(eng.runs(30)),
+        _ => {
+            println!("用法：flc-cli <bootstrap|project-add|project-list|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs> [参数]");
+            return;
+        }
+    };
+    match r {
+        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+        Err(e) => {
+            eprintln!("错误: {e}");
+            std::process::exit(2);
+        }
+    }
+}

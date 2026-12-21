@@ -1,0 +1,128 @@
+# FlowLens Codex · Codex 智能体工程指挥部
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> 给 Codex 补上它自己没有的那一层：**记忆、任务编排、项目管理、角色编制、审批、审计**。
+> Tauri 2 桌面应用（Rust + SQLite 后端，原生 ES 模块前端），把 `codex app-server` 当执行引擎，本体不 fork Codex、也不重写 agent。
+
+**和 [FlowLens](https://github.com/zonghengliao/flowlens) 的关系**：FlowLens 只读监控 Hermes kanban 的看板；FlowLens Codex 是独立产品，面向 Codex，具备写入能力（建项目 / 派任务 / 审批 / 验收），两个仓库互不依赖。
+
+---
+
+## 解决什么问题
+
+| 痛点 | Codex 现状 | FlowLens Codex 怎么补 |
+|---|---|---|
+| **记忆**：每次都要重复描述上下文 | `memories` 默认关、依赖 OpenAI 后端、只做全局线程摘要 | 分层记忆（项目 / 角色 / 任务）+ **候选 → 人工确认 → 生效**；每次运行自带 Context Pack，并把 token 预算与注入的记忆记录在案 |
+| **任务编排**：没有 kanban | thread/goal 只管一条线程 | 任务看板（父子依赖树、状态机、WIP 上限 1、失败可重派）+ 自动派发 |
+| **项目管理** | 多个仓库散着 | 项目实体（git 仓库路径、构建/测试命令）+ 任务 ↔ 运行 ↔ 交接包 ↔ 提交的关联 |
+| **角色管理** | 所有会话都是同一个默认 Codex | 内建角色（架构师 / 开发 / 测试 / 审查 / 产品），角色卡直接映射线程参数（指令、沙箱、审批策略） |
+| **验收靠人问** | 自报完成 | 每个任务带验收标准 + 验证命令；运行结束产出**交接包**（中文摘要 + 改动文件 + 验证结果），进 `review` 由人验收（通过 → `done`，打回必须写原因） |
+| **工作区互相踩** | worktree / 分支手工建 | 每次运行自动建独立 git worktree + 独立分支（`codex/<slug>-a<N>`） |
+| **审批没有收件箱** | 每次命令行手配 | 审批收件箱：允许一次 / 本会话允许 / 拒绝，真实回传到 `codex app-server` |
+| **成本不可见** | 只有账户级 | 每次运行记录 tokens in / out / cached，按任务、按运行可查 |
+| **过程黑盒** | TUI 只适合单会话 | 实时事件流（线程、思考帧、工具调用、验证、运行结束）+ 审计日志 |
+
+## 界面
+
+深空极光 + 玻璃拟态主题，六个页面：
+
+- **指挥中心** — 四个统计卡、雷达扫描的运行面板（实时滚动输出、已运行时长、token 用量）、最近动态
+- **任务看板** — 五列按父子关系排序的任务树（todo / 就绪 / 运行中 / 待验收 / 已完成），运行中的卡顶有流光
+- **审批收件箱** — 待处理审批一键处置
+- **记忆库** — 候选与生效中的记忆卡片，人工采纳后才生效
+- **角色团队** — 内建角色职责、沙箱与审批策略
+- **活动审计** — 事件与审计日志
+
+右侧任务抽屉：概览 / 运行 / 事件 / 交接包 / 审批五页签，交接包可一键「存为记忆候选」。
+
+## 架构
+
+```
+┌──────────────────── FlowLens Codex (Tauri 2) ────────────────────┐
+│  前端  app/src/  (原生 ES 模块 + CSS，无框架)                     │
+│    main.js 界面与事件流 · fmt.js 纯函数 · styles.css 视觉          │
+│        │  invoke (Tauri 命令)  ▲ flc-event 事件推送               │
+│  后端  app/src-tauri/src/                                        │
+│    lib.rs     17 个 Tauri 命令 + 事件桥                           │
+│    engine.rs  调度器 / Context Pack / 记忆 / 审批 / 验收 / 交接包  │
+│    db.rs      SQLite 13 张表（WAL，~/.flowlens-codex/…db）        │
+│    codex.rs   codex app-server 子进程 JSON-RPC v2 客户端          │
+└──────────────────────────────────┬───────────────────────────────┘
+                                   │ stdio JSON-RPC
+                         codex app-server（执行引擎）
+```
+
+- **运行模型**：一个 run 一个 `codex app-server` 进程；`thread/start` 注入角色指令与 Context Pack，`turn/start` 执行，流式事件落 `task_events` 并推给前端；审批请求挂起后由界面回传。
+- **数据目录**：`~/.flowlens-codex/`（可用 `FLC_DATA_DIR` 覆盖）—— `flowlens-codex.db`、`logs/`、`worktrees/`。
+- **并发**：`WIP_LIMIT = 1`（默认单项目同时只跑一个任务）。
+- **引擎参数可换模型**：`FLC_CODEX_ARGS`（例如 `-c model_provider=deepseek -c model=deepseek-flash`）；不设置则沿用 `~/.codex/config.toml` 的默认配置。**模型凭据只留在 `~/.codex/config.toml` / 环境变量，不写进本仓库。**
+
+## 构建
+
+```bash
+cd app
+pnpm install             # 首次需要放行 esbuild 构建脚本（pnpm-workspace.yaml 已随仓库提供）
+pnpm build               # 前端产物 → dist/
+pnpm tauri build --bundles app   # 打 .app（产物在 src-tauri/target/release/bundle/macos/）
+```
+
+- 需要 Node 20+、pnpm、Rust 1.94+、`codex-cli`（实测 0.178.0）已在 PATH。
+- macOS 27 构建注意：release 必须 `strip = "none"`，链接器走 `src-tauri/scripts/linkwrap.py`（绕开 ld-27200 的 Mach-O 字符串表对齐 bug）。
+
+## 无界面 CLI（`flc-cli`）
+
+与桌面端同一引擎、同一数据库，用于冒烟与脚本编排：
+
+```bash
+cargo build --bin flc-cli --manifest-path app/src-tauri/Cargo.toml
+alias flc=app/src-tauri/target/debug/flc-cli
+
+flc bootstrap
+flc project-add --name demo --repo /path/to/git/repo --test "make test"
+flc task-add --project <prj> --title "…" --spec "…" --acceptance "a|b" \
+             --verify "grep -q hello hello.txt" --status ready
+flc run-auto --id <tsk> --timeout 600     # 派发 + 等待 + 自动批准挂起审批
+flc task --id <tsk>                       # 详情：runs / handoffs / events / context_packs
+flc review --id <tsk> --pass --note "验收通过"
+flc review --id <tsk> --note "打回原因"    # 打回必须写原因
+flc memories --project <prj>              # 记忆（--status candidate|active）
+```
+
+## 测试
+
+```bash
+cd app && node --test tests/          # 前端纯函数单测
+cargo test --lib --offline            # 需要在 app/src-tauri 下执行；Rust 单测（串行执行）
+cargo check --offline --all-targets
+```
+
+当前实测基线（2026-12-21）：前端 **11 通过 / 0 失败**；Rust `cargo test --lib` **6 通过 / 0 失败**；`cargo check --all-targets` 0 错 0 警；`pnpm build` 通过。
+
+### 界面自检（真实后端 + headless Chrome）
+
+```bash
+cd app
+node e2e/uicheck.mjs --data /tmp/flc-ui/data --out /tmp/flc-ui/shots --seed --repo <一个 git 仓库路径>
+```
+
+把 `dist/` 用本地 HTTP 伺服起来，注入 `window.__TAURI__` 替身，替身的每个 `invoke` 都在 Node 里起一次 `flc-cli`（同一个引擎、同一个 SQLite），所以界面数据 100% 来自真实后端；命令名、入参、返回结构对不上会当场报错。脚本会走完六个页面 + 任务抽屉四个页签 + 新建任务弹窗，逐张截图并做布局体检（横向溢出 / 零尺寸带字节点 / 文字溢出不省略）、收集控制台报错。
+
+最近一次结果（2026-12-21）：**7 个页面区全部通过，12 张截图，控制台 0 报错，布局异常 0**。
+
+## 端到端冒烟（已实测跑通）
+
+在临时 git 仓库 + `deepseek-flash` 上：
+
+> 建项目 → 建任务 → `run-auto` 派发 → 引擎建 worktree（分支 `codex/hellotxt-hello-a1`）→ `codex app-server` 执行 → 模型在 worktree 写出 `hello.txt` → 验证命令 `grep -q hello hello.txt` 退出码 0 → 自动生成中文交接包 → 任务转 `review` → `review --pass` → `done`。
+
+数值：成功那次运行 attempt 2 `succeeded`，tokens in 64,818 / out 540 / cached 48,384；attempt 1 因模型名写错失败（记录在案）。
+
+## 文档
+
+- [`00-产品与架构设计.md`](00-产品与架构设计.md) — 问题清单、产品定义、架构、数据模型、里程碑（705 行）
+- [`SECURITY.md`](SECURITY.md) — 数据落地位置与凭据口径
+
+## 许可
+
+MIT

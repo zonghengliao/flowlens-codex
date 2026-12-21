@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FlowLens Codex</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="bg">
+      <div class="aurora a1"></div>
+      <div class="aurora a2"></div>
+      <div class="aurora a3"></div>
+      <canvas id="stars"></canvas>
+      <div class="grid-overlay"></div>
+      <div class="vignette"></div>
+    </div>
+
+    <div id="app">
+      <header class="titlebar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <span class="logo">
+            <svg viewBox="0 0 44 44" aria-hidden="true">
+              <defs>
+                <linearGradient id="lg1" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0" stop-color="#22d3ee" />
+                  <stop offset="0.55" stop-color="#818cf8" />
+                  <stop offset="1" stop-color="#f472b6" />
+                </linearGradient>
+              </defs>
+              <circle cx="22" cy="22" r="17" fill="none" stroke="url(#lg1)" stroke-width="2.4" opacity="0.95" />
+              <circle cx="22" cy="22" r="10.5" fill="none" stroke="url(#lg1)" stroke-width="1.6" opacity="0.55" />
+              <path d="M22 5 A17 17 0 0 1 39 22" fill="none" stroke="#67e8f9" stroke-width="3.2" stroke-linecap="round" />
+              <circle cx="22" cy="22" r="3.4" fill="#e879f9" />
+            </svg>
+          </span>
+          <span class="brand-text">FlowLens <em>Codex</em></span>
+        </div>
+        <div class="proj-switch" id="projSwitch" data-tauri-drag-region></div>
+        <div class="top-right" id="topRight"></div>
+      </header>
+
+      <div class="shell">
+        <aside class="side">
+          <nav id="nav"></nav>
+          <div class="side-foot" id="sideFoot"></div>
+        </aside>
+        <main id="main"></main>
+      </div>
+
+      <div id="drawerWrap"></div>
+      <div id="modalWrap"></div>
+      <div id="toast"></div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

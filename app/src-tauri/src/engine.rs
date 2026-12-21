@@ -1,0 +1,1405 @@
+// FlowLens Codex · 引擎：任务状态机、上下文组装、派发、验证、交接、记忆
+use crate::codex::{self, CodexSession, Signal};
+use crate::db::{self, get_setting, is_git_repo, new_id, now};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const WIP_LIMIT: usize = 1;
+
+#[derive(Clone)]
+pub struct Engine {
+    pub db: Arc<Mutex<Connection>>,
+    pub sessions: Arc<Mutex<HashMap<String, CodexSession>>>,
+    pub app: Option<tauri::AppHandle>,
+}
+
+pub fn codex_version() -> String {
+    std::process::Command::new("codex")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "不可用".into())
+}
+
+fn emit(app: &Option<tauri::AppHandle>, payload: Value) {
+    use tauri::Emitter;
+    if let Some(a) = app {
+        let _ = a.emit("flc-event", payload);
+    }
+}
+
+fn short(id: &str) -> String {
+    // worktree 目录名用完整 id（≤20 字符）；截到 14 会把序号/pid 位截掉，同秒建的任务会共用一个目录
+    id.chars().take(20).collect()
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_whitespace() || ch == '-' || ch == '_' {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let t = out.trim_matches('-').to_string();
+    if t.is_empty() {
+        "task".into()
+    } else {
+        t
+    }
+}
+
+fn trim_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max_chars).collect::<String>())
+    }
+}
+
+fn tail_text(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_chars {
+        s.to_string()
+    } else {
+        format!("…{}", s.chars().skip(n - max_chars).collect::<String>())
+    }
+}
+
+fn approx_tokens(s: &str) -> i64 {
+    (s.chars().count() as i64) / 2
+}
+
+pub fn sh_capture(cmd: &str, cwd: &Path, timeout: Duration) -> (i32, String) {
+    let logs = db::data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let base = new_id("log");
+    let so = logs.join(format!("{base}.out"));
+    let se = logs.join(format!("{base}.err"));
+    let so_f = match std::fs::File::create(&so) {
+        Ok(f) => f,
+        Err(e) => return (127, format!("无法创建日志文件: {e}")),
+    };
+    let se_f = match std::fs::File::create(&se) {
+        Ok(f) => f,
+        Err(e) => return (127, format!("无法创建日志文件: {e}")),
+    };
+    let mut c = match std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(so_f))
+        .stderr(Stdio::from(se_f))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&so);
+            let _ = std::fs::remove_file(&se);
+            return (127, format!("执行失败: {e}"));
+        }
+    };
+    let start = Instant::now();
+    let code = loop {
+        match c.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(130),
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    let _ = std::fs::remove_file(&so);
+                    let _ = std::fs::remove_file(&se);
+                    return (124, format!("验证命令超时（{} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&so);
+                let _ = std::fs::remove_file(&se);
+                return (127, format!("等待进程失败: {e}"));
+            }
+        }
+    };
+    let mut out = String::new();
+    if let Ok(s) = std::fs::read_to_string(&so) {
+        out.push_str(&s);
+    }
+    if let Ok(e) = std::fs::read_to_string(&se) {
+        out.push_str(&e);
+    }
+    let _ = std::fs::remove_file(&so);
+    let _ = std::fs::remove_file(&se);
+    (code, tail_text(out.trim(), 2400))
+}
+
+fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            } else {
+                None
+            }
+        })
+}
+
+impl Engine {
+    pub fn new(app: Option<tauri::AppHandle>) -> Result<Self, String> {
+        let conn = db::open()?;
+        Ok(Self {
+            db: Arc::new(Mutex::new(conn)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            app,
+        })
+    }
+
+    // ---------- 查询 ----------
+
+    pub fn bootstrap(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let counts: Value = [
+            "todo",
+            "ready",
+            "running",
+            "review",
+            "done",
+            "blocked",
+            "cancelled",
+        ]
+        .iter()
+        .map(|s| {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE status=? AND deleted_at IS NULL",
+                    params![s],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (s.to_string(), json!(n))
+        })
+        .collect::<serde_json::Map<String, Value>>()
+        .into();
+        let projects: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let pending_approvals: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM approvals WHERE status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let pending_memories: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE status='candidate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let done_today: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status='done' AND deleted_at IS NULL AND date(done_at,'unixepoch','localtime') = date('now','localtime')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let active_run: Value = c
+            .query_row(
+                "SELECT r.id, r.task_id, r.status, r.started_at, r.tokens_in, r.tokens_out, r.tokens_cached, t.title FROM task_runs r LEFT JOIN tasks t ON t.id=r.task_id WHERE r.status IN ('starting','running','waiting_approval','verifying') ORDER BY r.started_at DESC LIMIT 1",
+                [],
+                |r| Ok(json!({"id": db::row_str(r,0), "task_id": db::row_str(r,1), "status": db::row_str(r,2), "started_at": r.get::<_, Option<i64>>(3).ok().flatten(), "tokens_in": r.get::<_, i64>(4).unwrap_or(0), "tokens_out": r.get::<_, i64>(5).unwrap_or(0), "tokens_cached": r.get::<_, i64>(6).unwrap_or(0), "title": db::row_str(r,7)}))
+            )
+            .ok()
+            .unwrap_or(Value::Null);
+        let db_path = db::data_dir().join("flowlens-codex.db");
+        let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        json!({
+            "counts": counts, "projects": projects, "pending_approvals": pending_approvals,
+            "pending_memories": pending_memories, "done_today": done_today,
+            "active_run": active_run, "db_size": db_size, "data_dir": db::data_dir().to_string_lossy(),
+            "codex_version": codex_version(), "wip_limit": WIP_LIMIT,
+            "auto_dispatch": get_setting(&c, "auto_dispatch").map(|s| s == "true").unwrap_or(false),
+        })
+    }
+
+    pub fn recent_activity(&self, limit: i64) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT e.id, e.task_id, e.run_id, e.kind, e.actor, e.payload_json, e.at, t.title FROM task_events e LEFT JOIN tasks t ON t.id=e.task_id ORDER BY e.id DESC LIMIT ?1")
+            .ok();
+        let mut out = Vec::new();
+        if let Some(ref mut s) = st {
+            if let Ok(rows) = s.query_map(params![limit], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0).unwrap_or(0), "task_id": db::row_str(r,1), "run_id": db::row_str(r,2), "kind": db::row_str(r,3), "actor": db::row_str(r,4), "payload": db::row_json(r,5, json!({})), "at": r.get::<_, i64>(6).unwrap_or(0), "task_title": db::row_str(r,7)}))
+            }) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn projects(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT id,name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,created_at FROM projects WHERE deleted_at IS NULL ORDER BY created_at DESC").ok();
+        let mut out = Vec::new();
+        if let Some(ref mut s) = st {
+            if let Ok(rows) = s.query_map([], |r| {
+                let repo = db::row_str(r, 3);
+                Ok(json!({"id": db::row_str(r,0), "name": db::row_str(r,1), "description": db::row_str(r,2), "repo_path": repo, "repo_ok": is_git_repo(&repo), "default_branch": db::row_str(r,4), "build_cmd": db::row_str(r,5), "test_cmd": db::row_str(r,6), "conventions_md": db::row_str(r,7), "created_at": r.get::<_, i64>(8).unwrap_or(0)}))
+            }) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn create_project(&self, p: &Value) -> Result<Value, String> {
+        let name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let repo = p
+            .get("repo_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Err("项目名称不能为空".into());
+        }
+        if repo.is_empty() {
+            return Err("仓库路径不能为空".into());
+        }
+        let path = PathBuf::from(&repo);
+        if !path.is_dir() {
+            return Err(format!("仓库目录不存在: {repo}"));
+        }
+        if !is_git_repo(&repo) {
+            return Err(format!("不是 git 仓库: {repo}"));
+        }
+        let id = new_id("prj");
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO projects(id,name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![id, name, p.get("description").and_then(|v| v.as_str()).unwrap_or(""), repo,
+                p.get("default_branch").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("main"),
+                p.get("build_cmd").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("test_cmd").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("conventions_md").and_then(|v| v.as_str()).unwrap_or(""),
+                now(), now()],
+        ).map_err(|e| format!("创建项目失败: {e}"))?;
+        db::audit(
+            &c,
+            "human",
+            "create_project",
+            &id,
+            json!({"name": name, "repo_path": repo}),
+        );
+        Ok(json!({"id": id}))
+    }
+
+    pub fn roles(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT id,project_id,name,mission,rules_md,model,sandbox,approval_policy,budget_tokens,max_parallel,builtin FROM roles ORDER BY builtin DESC, created_at ASC").ok();
+        let mut out = Vec::new();
+        if let Some(ref mut s) = st {
+            if let Ok(rows) = s.query_map([], |r| Ok(db::role_json(r))) {
+                for x in rows.flatten() {
+                    out.push(x);
+                }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn tasks(&self, project_id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        let sql = "SELECT t.id,t.project_id,t.parent_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.blocker_reason,t.created_at,t.started_at,t.done_at,t.sort, r.name, r.sandbox,
+                   (SELECT COUNT(*) FROM tasks c WHERE c.parent_id=t.id AND c.deleted_at IS NULL) AS child_total,
+                   (SELECT COUNT(*) FROM tasks c WHERE c.parent_id=t.id AND c.deleted_at IS NULL AND c.status='done') AS child_done,
+                   (SELECT id FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run,
+                   (SELECT status FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run_status,
+                   (SELECT started_at FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run_started,
+                   (SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_tokens
+                   FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.project_id=?1 AND t.deleted_at IS NULL ORDER BY COALESCE(t.parent_id,''), t.sort ASC, t.created_at ASC";
+        if let Ok(mut st) = c.prepare(sql) {
+            if let Ok(rows) = st.query_map(params![project_id], |r| {
+                let id = db::row_str(r, 0);
+                Ok(json!({
+                    "id": id, "project_id": db::row_str(r,1), "parent_id": r.get::<_, Option<String>>(2).ok().flatten(),
+                    "title": db::row_str(r,3), "status": db::row_str(r,4),
+                    "role_id": db::row_str(r,5), "role_name": db::row_str(r,15), "sandbox": db::row_str(r,16),
+                    "spec_md": db::row_str(r,6), "acceptance": db::row_json(r,7, json!([])),
+                    "verify_cmd": r.get::<_, Option<String>>(8).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(9).ok().flatten(),
+                    "blocker_reason": r.get::<_, Option<String>>(10).ok().flatten(),
+                    "created_at": r.get::<_, i64>(11).unwrap_or(0), "started_at": r.get::<_, Option<i64>>(12).ok().flatten(), "done_at": r.get::<_, Option<i64>>(13).ok().flatten(),
+                    "sort": r.get::<_, i64>(14).unwrap_or(0),
+                    "child_total": r.get::<_, i64>(17).unwrap_or(0), "child_done": r.get::<_, i64>(18).unwrap_or(0),
+                    "last_run": r.get::<_, Option<String>>(19).ok().flatten(), "last_run_status": r.get::<_, Option<String>>(20).ok().flatten(),
+                    "last_run_started": r.get::<_, Option<i64>>(21).ok().flatten(), "last_tokens": r.get::<_, i64>(22).unwrap_or(0),
+                }))
+            }) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn create_task(&self, p: &Value) -> Result<Value, String> {
+        let project_id = p.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+        let title = p
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return Err("任务标题不能为空".into());
+        }
+        if project_id.is_empty() {
+            return Err("缺少项目".into());
+        }
+        let c = self.db.lock().unwrap();
+        let exists: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE id=? AND deleted_at IS NULL",
+                params![project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err("项目不存在".into());
+        }
+        let id = new_id("tsk");
+        let status = p
+            .get("status")
+            .and_then(|v| v.as_str())
+            .filter(|s| ["todo", "ready"].contains(s))
+            .unwrap_or("todo");
+        c.execute(
+            "INSERT INTO tasks(id,project_id,parent_id,title,status,role_id,spec_md,acceptance_json,verify_cmd,budget_tokens,sort,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![id, project_id,
+                p.get("parent_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+                title, status,
+                p.get("role_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("role-dev"),
+                p.get("spec_md").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("acceptance").cloned().unwrap_or(json!([])).to_string(),
+                p.get("verify_cmd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+                p.get("budget_tokens").and_then(|v| v.as_i64()),
+                p.get("sort").and_then(|v| v.as_i64()).unwrap_or(0),
+                now(), now()],
+        ).map_err(|e| format!("创建任务失败: {e}"))?;
+        db::event(
+            &c,
+            Some(&id),
+            None,
+            "created",
+            "human",
+            json!({"title": title}),
+        );
+        db::audit(
+            &c,
+            "human",
+            "create_task",
+            &id,
+            json!({"title": title, "project_id": project_id}),
+        );
+        Ok(json!({"id": id}))
+    }
+
+    /// 派发前置条件检查；返回 (task, project, role) 的必要字段
+    fn preflight(&self, c: &Connection, task_id: &str) -> Result<Value, String> {
+        let t = c
+            .query_row(
+                "SELECT t.id,t.project_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.parent_id FROM tasks t WHERE t.id=? AND t.deleted_at IS NULL",
+                params![task_id],
+                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "title": db::row_str(r,2), "status": db::row_str(r,3), "role_id": db::row_str(r,4), "spec_md": db::row_str(r,5), "acceptance": db::row_json(r,6, json!([])), "verify_cmd": r.get::<_, Option<String>>(7).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(8).ok().flatten(), "parent_id": r.get::<_, Option<String>>(9).ok().flatten()})),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        let status = t["status"].as_str().unwrap_or("");
+        if !["todo", "ready", "blocked"].contains(&status) {
+            return Err(format!(
+                "当前状态为 {status}，只有 todo / ready / blocked 状态可派发"
+            ));
+        }
+        let active: i64 = c.query_row("SELECT COUNT(*) FROM task_runs WHERE status IN ('starting','running','waiting_approval','verifying')", [], |r| r.get(0)).unwrap_or(0);
+        if active as usize >= WIP_LIMIT {
+            return Err(format!(
+                "已有 {active} 个任务在运行（WIP 上限 {WIP_LIMIT}），等它结束再派"
+            ));
+        }
+        let pending_children: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE parent_id=? AND status!='done' AND status!='cancelled' AND deleted_at IS NULL", params![task_id], |r| r.get(0)).unwrap_or(0);
+        if pending_children > 0 {
+            return Err(format!(
+                "还有 {pending_children} 个子任务未完成，先完成子任务再派父任务"
+            ));
+        }
+        let pending_deps: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM task_links l JOIN tasks d ON d.id=l.child_id WHERE l.parent_id=? AND l.kind='depends' AND d.status!='done' AND d.deleted_at IS NULL",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if pending_deps > 0 {
+            return Err(format!("还有 {pending_deps} 个依赖任务未完成"));
+        }
+        let proj = c
+            .query_row(
+                "SELECT name,repo_path,default_branch,build_cmd,test_cmd,conventions_md FROM projects WHERE id=? AND deleted_at IS NULL",
+                params![t["project_id"].as_str().unwrap_or("")],
+                |r| Ok(json!({"name": db::row_str(r,0), "repo_path": db::row_str(r,1), "default_branch": db::row_str(r,2), "build_cmd": db::row_str(r,3), "test_cmd": db::row_str(r,4), "conventions_md": db::row_str(r,5)})),
+            )
+            .map_err(|_| "项目不存在".to_string())?;
+        let repo = proj["repo_path"].as_str().unwrap_or("");
+        if !Path::new(repo).is_dir() || !is_git_repo(repo) {
+            return Err(format!("项目仓库不可用: {repo}"));
+        }
+        let dirty = git_out(Path::new(repo), &["status", "--porcelain"])
+            .map(|s| !s.is_empty())
+            .unwrap_or(true);
+        if dirty {
+            return Err("项目主工作区有未提交改动或无法读取 git 状态；请先提交/清理主工作区再派发（任务在独立 worktree 里跑）".into());
+        }
+        let role = c
+            .query_row(
+                "SELECT id,name,mission,rules_md,sandbox,approval_policy,budget_tokens,model FROM roles WHERE id=?",
+                params![t["role_id"].as_str().unwrap_or("role-dev")],
+                |r| Ok(json!({"id": db::row_str(r,0), "name": db::row_str(r,1), "mission": db::row_str(r,2), "rules_md": db::row_str(r,3), "sandbox": db::row_str(r,4), "approval_policy": db::row_str(r,5), "budget_tokens": r.get::<_, i64>(6).unwrap_or(60000), "model": r.get::<_, Option<String>>(7).ok().flatten()})),
+            )
+            .map_err(|_| "角色不存在".to_string())?;
+        Ok(json!({"task": t, "project": proj, "role": role}))
+    }
+
+    pub fn dispatch(&self, task_id: &str) -> Result<String, String> {
+        let (pre, attempt, run_id, wt, branch, thread_prompt, dev_instructions, _pack_id) = {
+            let c = self.db.lock().unwrap();
+            let pre = self.preflight(&c, task_id)?;
+            let attempt: i64 = c
+                .query_row(
+                    "SELECT COALESCE(MAX(attempt),0)+1 FROM task_runs WHERE task_id=?",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            let run_id = new_id("run");
+            let proj = &pre["project"];
+            let task = &pre["task"];
+            let role = &pre["role"];
+            let repo = Path::new(proj["repo_path"].as_str().unwrap_or(""));
+            let wt = db::data_dir()
+                .join("worktrees")
+                .join(short(task["project_id"].as_str().unwrap_or("p")))
+                .join(short(task_id));
+            let branch = format!(
+                "codex/{}-a{}",
+                slugify(task["title"].as_str().unwrap_or("task")),
+                attempt
+            );
+            // worktree：已存在则复用（同一任务重派），否则新建
+            if !wt.join(".git").exists() {
+                if let Some(parent) = wt.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let wt_s = wt.to_string_lossy().to_string();
+                let add = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["worktree", "add", "-b", &branch, &wt_s])
+                    .output();
+                match add {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => {
+                        return Err(format!(
+                            "创建 worktree 失败: {}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        ))
+                    }
+                    Err(e) => return Err(format!("创建 worktree 失败: {e}")),
+                }
+            }
+            // 上下文包
+            let (pack_id, prompt, dev) = self.build_context(&c, &pre, attempt, &branch)?;
+            db::event(
+                &c,
+                Some(task_id),
+                Some(&run_id),
+                "dispatch",
+                "system",
+                json!({"attempt": attempt, "branch": branch, "worktree": wt.to_string_lossy(), "role": role["name"]}),
+            );
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,context_pack_id,provider) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![run_id, task_id, attempt, "app-server", wt.to_string_lossy().to_string(), branch, "starting", now(), pack_id, "codex"],
+            ).map_err(|e| format!("写入 run 失败: {e}"))?;
+            c.execute("UPDATE tasks SET status='running', started_at=?, updated_at=?, blocker_reason=NULL WHERE id=?", params![now(), now(), task_id]).ok();
+            (pre, attempt, run_id, wt, branch, prompt, dev, pack_id)
+        };
+        emit(
+            &self.app,
+            json!({"type":"dispatch","task_id":task_id,"run_id":run_id,"attempt":attempt}),
+        );
+
+        let eng = self.clone();
+        let run_id2 = run_id.clone();
+        let task_id2 = task_id.to_string();
+        std::thread::spawn(move || {
+            let db = eng.db.clone();
+            let (tx, rx) = mpsc::channel::<Signal>();
+            let session = match codex::spawn(codex::SpawnArgs {
+                run_id: run_id2.clone(),
+                task_id: task_id2.clone(),
+                db: db.clone(),
+                app: eng.app.clone(),
+                signal_tx: tx,
+            }) {
+                Ok(s) => s,
+                Err(e) => {
+                    eng.finish_run(
+                        &task_id2,
+                        &run_id2,
+                        None,
+                        "failed",
+                        Some(&format!("启动引擎失败: {e}")),
+                        &pre,
+                        &wt,
+                        false,
+                    );
+                    return;
+                }
+            };
+            eng.sessions
+                .lock()
+                .unwrap()
+                .insert(run_id2.clone(), session.clone());
+            let session_for_fail = session.clone();
+            let r = (|| -> Result<(), String> {
+                session_for_fail.handshake()?;
+                let role = &pre["role"];
+                let mut params = json!({
+                    "cwd": wt.to_string_lossy(),
+                    "approvalPolicy": role["approval_policy"].as_str().unwrap_or("on-request"),
+                    "sandbox": role["sandbox"].as_str().unwrap_or("workspace-write"),
+                    "ephemeral": false,
+                    "serviceName": "flowlens_codex",
+                    "developerInstructions": dev_instructions,
+                });
+                if let Some(m) = role["model"].as_str() {
+                    if !m.is_empty() {
+                        params["model"] = json!(m);
+                    }
+                }
+                let tid = session_for_fail.start_thread(params)?;
+                {
+                    let c = db.lock().unwrap();
+                    let _ = c.execute(
+                        "UPDATE task_runs SET thread_id=?, status='running' WHERE id=?",
+                        params![tid, run_id2],
+                    );
+                    db::event(
+                        &c,
+                        Some(&task_id2),
+                        Some(&run_id2),
+                        "thread",
+                        "system",
+                        json!({"thread_id": tid}),
+                    );
+                }
+                session_for_fail.start_turn(&thread_prompt)?;
+                emit(
+                    &eng.app,
+                    json!({"type":"running","task_id":task_id2,"run_id":run_id2}),
+                );
+                let timeout = Duration::from_secs(2700);
+                match rx.recv_timeout(timeout) {
+                    Ok(Signal::TurnDone(snapshot)) => {
+                        let tstatus = snapshot
+                            .pointer("/turn/status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let err = snapshot
+                            .pointer("/turn/error")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let final_text = snapshot
+                            .get("final_text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        drop(session_for_fail);
+                        if tstatus == "completed" {
+                            eng.complete_turn(&task_id2, &run_id2, &final_text, &pre, &wt, &branch);
+                        } else if tstatus == "interrupted" {
+                            eng.write_handoff(&task_id2, &run_id2, &final_text, &wt, Value::Null);
+                            eng.finish_run(
+                                &task_id2,
+                                &run_id2,
+                                None,
+                                "interrupted",
+                                Some("运行被人工中断"),
+                                &pre,
+                                &wt,
+                                false,
+                            );
+                        } else {
+                            let reason = format!(
+                                "turn {}: {}",
+                                if tstatus.is_empty() {
+                                    "failed"
+                                } else {
+                                    &tstatus
+                                },
+                                trim_text(&err.to_string(), 300)
+                            );
+                            eng.write_handoff(&task_id2, &run_id2, &final_text, &wt, Value::Null);
+                            eng.finish_run(
+                                &task_id2,
+                                &run_id2,
+                                None,
+                                "failed",
+                                Some(&reason),
+                                &pre,
+                                &wt,
+                                false,
+                            );
+                        }
+                        Ok(())
+                    }
+                    Ok(Signal::Broken(why)) => {
+                        eng.write_handoff(&task_id2, &run_id2, "", &wt, Value::Null);
+                        eng.finish_run(
+                            &task_id2,
+                            &run_id2,
+                            None,
+                            "failed",
+                            Some(&why),
+                            &pre,
+                            &wt,
+                            false,
+                        );
+                        Ok(())
+                    }
+                    Err(_) => {
+                        let _ = session_for_fail.interrupt();
+                        eng.write_handoff(&task_id2, &run_id2, "", &wt, Value::Null);
+                        eng.finish_run(
+                            &task_id2,
+                            &run_id2,
+                            None,
+                            "failed",
+                            Some("运行超时（45 分钟）"),
+                            &pre,
+                            &wt,
+                            false,
+                        );
+                        Ok(())
+                    }
+                }
+            })();
+            if let Err(e) = r {
+                eng.finish_run(
+                    &task_id2,
+                    &run_id2,
+                    None,
+                    "failed",
+                    Some(&e),
+                    &pre,
+                    &wt,
+                    false,
+                );
+            }
+            session.kill();
+            eng.sessions.lock().unwrap().remove(&run_id2);
+            emit(
+                &eng.app,
+                json!({"type":"run_finished","task_id":task_id2,"run_id":run_id2}),
+            );
+        });
+        Ok(run_id)
+    }
+
+    fn build_context(
+        &self,
+        c: &Connection,
+        pre: &Value,
+        attempt: i64,
+        branch: &str,
+    ) -> Result<(String, String, String), String> {
+        let task = &pre["task"];
+        let proj = &pre["project"];
+        let role = &pre["role"];
+        let pid = task["project_id"].as_str().unwrap_or("");
+        let budget = task["budget_tokens"]
+            .as_i64()
+            .unwrap_or(6000)
+            .clamp(1500, 30000) as usize;
+
+        let mut mem_lines = Vec::new();
+        let mut mem_ids = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT id,kind,title,content FROM memories WHERE status='active' AND (scope='project' AND scope_id=?1 OR scope='global') ORDER BY pinned DESC, use_count DESC, updated_at DESC LIMIT 24") {
+            if let Ok(rows) = st.query_map(params![pid], |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2), db::row_str(r,3)))) {
+                for (id, kind, title, content) in rows.flatten() {
+                    mem_ids.push(id);
+                    mem_lines.push(format!("- [{}] {}：{}", kind, title, trim_text(&content, 260)));
+                }
+            }
+        }
+        // 上一次交接
+        let mut prev_line = String::new();
+        if attempt > 1 {
+            if let Ok((summary, tests)) = c.query_row(
+                "SELECT summary_md, tests_json FROM handoffs h JOIN task_runs r ON r.id=h.run_id WHERE h.task_id=? ORDER BY h.created_at DESC LIMIT 1",
+                params![task["id"].as_str().unwrap_or("")],
+                |r| Ok((db::row_str(r, 0), db::row_str(r, 1))),
+            ) {
+                prev_line = format!("\n## 上一次尝试的交接\n结论摘要：{}\n验证：{}\n", trim_text(&summary, 900), trim_text(&tests, 300));
+            }
+        }
+        let acceptance: Vec<String> = task["acceptance"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|x| x.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let acc = if acceptance.is_empty() {
+            "- （任务未列验收标准，请按简报完成并说明）".to_string()
+        } else {
+            acceptance
+                .iter()
+                .map(|x| format!("- [ ] {x}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let proj_test = proj["test_cmd"].as_str().unwrap_or("").to_string();
+        let task_verify = task["verify_cmd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let verify: String = task_verify.clone().unwrap_or_else(|| proj_test.clone());
+        let mut prompt = format!(
+            "# 任务：{}\n\n## 简报\n{}\n\n## 验收标准\n{}\n\n## 执行环境\n- 当前工作目录是你的独立 git worktree（分支 {branch}）。只允许修改这里的文件，禁止 git push、禁止改其他仓库。\n- 验证命令：{}\n\n## 项目：{}\n{}\n",
+            task["title"].as_str().unwrap_or(""),
+            task["spec_md"].as_str().filter(|s| !s.is_empty()).unwrap_or("（无额外简报，按标题与验收标准完成）"),
+            acc,
+            if verify.is_empty() { "（未指定，完成后请自行做合理自检）" } else { verify.as_str() },
+            proj["name"].as_str().unwrap_or(""),
+            if proj["conventions_md"].as_str().unwrap_or("").is_empty() { String::new() } else { format!("项目规约：\n{}", proj["conventions_md"].as_str().unwrap_or("")) },
+        );
+        if !mem_lines.is_empty() {
+            prompt.push_str("\n## 长期记忆（项目，已审校）\n");
+            prompt.push_str(&mem_lines.join("\n"));
+            prompt.push('\n');
+        }
+        prompt.push_str(&prev_line);
+        prompt.push_str("\n## 交付要求\n1. 完成后自检验收标准。\n2. 不要执行 git push 或修改主工作区。\n3. 最后一条消息用中文给出：改了什么 / 动了哪些文件 / 验证结果（命令与退出码）/ 未解决或待确认的问题。\n");
+
+        // token 预算截断：按段裁剪总长
+        let max_chars = budget * 2;
+        if prompt.chars().count() > max_chars {
+            prompt = format!(
+                "{}\n…（上下文超出预算，已截断）",
+                prompt.chars().take(max_chars).collect::<String>()
+            );
+        }
+        let token_est = approx_tokens(&prompt);
+        let dev = format!(
+            "{}\n\n## 角色职责\n{}",
+            role["rules_md"].as_str().unwrap_or(""),
+            role["mission"].as_str().unwrap_or("")
+        );
+        let pack_id = new_id("ctx");
+        {
+            let _ = c.execute(
+                "INSERT INTO context_packs(id,task_id,version,sections_json,memory_ids_json,token_est,created_at) VALUES(?,?,?,?,?,?,?)",
+                params![pack_id, task["id"].as_str().unwrap_or(""), attempt, json!({"role": role["name"], "prompt_chars": prompt.chars().count(), "memories": mem_lines.len(), "had_prev_handoff": attempt > 1}).to_string(), json!(mem_ids).to_string(), token_est, now()],
+            );
+            for id in &mem_ids {
+                let _ = c.execute(
+                    "UPDATE memories SET use_count=use_count+1, last_used_at=? WHERE id=?",
+                    params![now(), id],
+                );
+            }
+        }
+        Ok((pack_id, prompt, dev))
+    }
+
+    fn write_handoff(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        final_text: &str,
+        wt: &Path,
+        verify: Value,
+    ) -> String {
+        let c = self.db.lock().unwrap();
+        let files = git_out(wt, &["status", "--porcelain"])
+            .map(|s| {
+                s.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let hid = new_id("hnd");
+        let tokens: i64 = c
+            .query_row(
+                "SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs WHERE id=?",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let _ = c.execute(
+            "INSERT INTO handoffs(id,task_id,run_id,files_json,tests_json,summary_md,context_tokens,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            params![hid, task_id, run_id, json!(files).to_string(), verify.to_string(), trim_text(final_text, 8000), tokens, now()],
+        );
+        db::event(
+            &c,
+            Some(task_id),
+            Some(run_id),
+            "handoff",
+            "system",
+            json!({"id": hid, "files": files.len(), "summary_chars": final_text.chars().count()}),
+        );
+        hid
+    }
+
+    fn complete_turn(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        final_text: &str,
+        pre: &Value,
+        wt: &Path,
+        branch: &str,
+    ) {
+        let verify_cmd = pre["task"]["verify_cmd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                pre["project"]["test_cmd"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+        {
+            let c = self.db.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE task_runs SET status='verifying' WHERE id=?",
+                params![run_id],
+            );
+            db::event(
+                &c,
+                Some(task_id),
+                Some(run_id),
+                "verify_start",
+                "system",
+                json!({"cmd": verify_cmd}),
+            );
+        }
+        emit(
+            &self.app,
+            json!({"type":"verifying","task_id":task_id,"run_id":run_id,"cmd":verify_cmd}),
+        );
+        let verify_result = match &verify_cmd {
+            Some(cmd) => {
+                let (code, out) = sh_capture(cmd, wt, Duration::from_secs(300));
+                json!({"cmd": cmd, "exit": code, "ok": code == 0, "output": trim_text(&out, 1200)})
+            }
+            None => json!({"cmd": Value::Null, "exit": 0, "ok": true, "output": "未指定验证命令"}),
+        };
+        {
+            let c = self.db.lock().unwrap();
+            db::event(
+                &c,
+                Some(task_id),
+                Some(run_id),
+                "verify",
+                "system",
+                verify_result.clone(),
+            );
+        }
+        self.write_handoff(task_id, run_id, final_text, wt, verify_result.clone());
+        let ok = verify_result["ok"].as_bool().unwrap_or(false);
+        if ok {
+            self.finish_run(
+                task_id,
+                run_id,
+                Some(&json!({"verify": verify_result, "branch": branch}).to_string()),
+                "succeeded",
+                Some("turn completed"),
+                pre,
+                wt,
+                true,
+            );
+        } else {
+            let reason = format!(
+                "验证命令未通过（exit {}）：{}",
+                verify_result["exit"],
+                trim_text(verify_result["cmd"].as_str().unwrap_or(""), 120)
+            );
+            self.finish_run(
+                task_id,
+                run_id,
+                None,
+                "failed",
+                Some(&reason),
+                pre,
+                wt,
+                false,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_run(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        _verify: Option<&str>,
+        run_status: &str,
+        reason: Option<&str>,
+        _pre: &Value,
+        _wt: &Path,
+        to_review: bool,
+    ) {
+        let (project_id, new_task_status, blocker) = {
+            let c = self.db.lock().unwrap();
+            let pid: String = c
+                .query_row(
+                    "SELECT project_id FROM tasks WHERE id=?",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            let _ = c.execute(
+                "UPDATE task_runs SET status=?, ended_at=?, exit_reason=? WHERE id=?",
+                params![run_status, now(), reason, run_id],
+            );
+            let (st, blk) = if to_review {
+                ("review", None)
+            } else {
+                ("blocked", reason)
+            };
+            let _ = c.execute(
+                "UPDATE tasks SET status=?, blocker_reason=?, updated_at=? WHERE id=?",
+                params![st, blk, now(), task_id],
+            );
+            db::event(
+                &c,
+                Some(task_id),
+                Some(run_id),
+                "run_end",
+                "system",
+                json!({"status": run_status, "reason": reason, "task_status": st}),
+            );
+            db::audit(
+                &c,
+                "system",
+                "run_end",
+                run_id,
+                json!({"task_id": task_id, "status": run_status, "reason": reason}),
+            );
+            (pid, st, blk)
+        };
+        emit(
+            &self.app,
+            json!({"type":"task_status","task_id":task_id,"status":new_task_status,"blocker_reason":blocker,"run_id":run_id,"run_status":run_status}),
+        );
+        if to_review {
+            self.maybe_auto_dispatch(&project_id);
+        }
+    }
+
+    fn maybe_auto_dispatch(&self, project_id: &str) {
+        let auto = {
+            let c = self.db.lock().unwrap();
+            get_setting(&c, "auto_dispatch")
+                .map(|s| s == "true")
+                .unwrap_or(false)
+        };
+        if !auto {
+            return;
+        }
+        let next: Option<String> = {
+            let c = self.db.lock().unwrap();
+            let mut st = match c.prepare("SELECT id FROM tasks WHERE project_id=? AND status IN ('ready','todo') AND deleted_at IS NULL ORDER BY CASE status WHEN 'ready' THEN 0 ELSE 1 END, sort ASC, created_at ASC") { Ok(s) => s, Err(_) => return };
+            let ids: Vec<String> = st
+                .query_map(params![project_id], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default();
+            ids.into_iter().find(|id| self.preflight(&c, id).is_ok())
+        };
+        if let Some(id) = next {
+            let eng = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                if let Err(e) = eng.dispatch(&id) {
+                    if let Ok(c) = eng.db.lock() {
+                        db::event(
+                            &c,
+                            Some(&id),
+                            None,
+                            "auto_dispatch_skip",
+                            "system",
+                            json!({"reason": e}),
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    // ---------- 人工操作 ----------
+
+    pub fn interrupt(&self, run_id: &str) -> Result<(), String> {
+        let s = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(run_id)
+            .cloned()
+            .ok_or("找不到运行中的会话（可能已结束）")?;
+        s.interrupt()?;
+        if let Ok(c) = self.db.lock() {
+            db::audit(&c, "human", "interrupt_run", run_id, json!({}));
+        }
+        Ok(())
+    }
+
+    pub fn approve(&self, approval_id: &str, decision: &str) -> Result<(), String> {
+        if !["accept", "acceptForSession", "decline", "cancel"].contains(&decision) {
+            return Err("非法审批决定".into());
+        }
+        let run_id: String = {
+            let c = self.db.lock().unwrap();
+            c.query_row(
+                "SELECT run_id FROM approvals WHERE id=? AND status='pending'",
+                params![approval_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "审批不存在或已处理".to_string())?
+        };
+        let s = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&run_id)
+            .cloned()
+            .ok_or("对应运行已结束，审批失效")?;
+        s.respond_approval(approval_id, decision)
+    }
+
+    pub fn review_task(&self, task_id: &str, pass: bool, note: &str) -> Result<(), String> {
+        let c = self.db.lock().unwrap();
+        let status: String = c
+            .query_row(
+                "SELECT status FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        if status != "review" {
+            return Err(format!("当前状态为 {status}，只有 review 状态可验收"));
+        }
+        if pass {
+            c.execute("UPDATE tasks SET status='done', done_at=?, updated_at=?, blocker_reason=NULL WHERE id=?", params![now(), now(), task_id]).map_err(|e| e.to_string())?;
+            db::event(
+                &c,
+                Some(task_id),
+                None,
+                "accepted",
+                "human",
+                json!({"note": note}),
+            );
+            db::audit(&c, "human", "task_accept", task_id, json!({"note": note}));
+        } else if note.trim().is_empty() {
+            return Err("打回必须写原因".into());
+        } else {
+            c.execute(
+                "UPDATE tasks SET status='blocked', blocker_reason=?, updated_at=? WHERE id=?",
+                params![format!("验收未通过：{note}"), now(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+            db::event(
+                &c,
+                Some(task_id),
+                None,
+                "rejected",
+                "human",
+                json!({"note": note}),
+            );
+            db::audit(&c, "human", "task_reject", task_id, json!({"note": note}));
+        }
+        Ok(())
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> Result<(), String> {
+        let c = self.db.lock().unwrap();
+        let status: String = c
+            .query_row(
+                "SELECT status FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        if status == "running" {
+            return Err("运行中的任务请先中断运行".into());
+        }
+        c.execute(
+            "UPDATE tasks SET status='cancelled', updated_at=? WHERE id=?",
+            params![now(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        let children: Vec<String> = {
+            let mut st = c
+                .prepare(
+                    "SELECT id FROM tasks WHERE parent_id=? AND status NOT IN ('done','cancelled')",
+                )
+                .map_err(|e| e.to_string())?;
+            let it = st
+                .query_map(params![task_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        for ch in children {
+            let _ = c.execute(
+                "UPDATE tasks SET status='cancelled', updated_at=? WHERE id=?",
+                params![now(), ch],
+            );
+        }
+        db::event(&c, Some(task_id), None, "cancelled", "human", json!({}));
+        db::audit(&c, "human", "task_cancel", task_id, json!({}));
+        Ok(())
+    }
+
+    pub fn set_auto_dispatch(&self, on: bool) {
+        let c = self.db.lock().unwrap();
+        db::set_setting(&c, "auto_dispatch", if on { "true" } else { "false" });
+        db::audit(
+            &c,
+            "human",
+            "set_auto_dispatch",
+            "settings",
+            json!({"on": on}),
+        );
+    }
+
+    // ---------- 详情 ----------
+
+    pub fn task_detail(&self, task_id: &str) -> Result<Value, String> {
+        let c = self.db.lock().unwrap();
+        let task: Value = c
+            .query_row(
+                "SELECT t.id,t.project_id,t.parent_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.blocker_reason,t.created_at,t.started_at,t.done_at,r.name,r.sandbox,t.sort FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=? AND t.deleted_at IS NULL",
+                params![task_id],
+                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "parent_id": r.get::<_, Option<String>>(2).ok().flatten(), "title": db::row_str(r,3), "status": db::row_str(r,4), "role_id": db::row_str(r,5), "spec_md": db::row_str(r,6), "acceptance": db::row_json(r,7, json!([])), "verify_cmd": r.get::<_, Option<String>>(8).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(9).ok().flatten(), "blocker_reason": r.get::<_, Option<String>>(10).ok().flatten(), "created_at": r.get::<_, i64>(11).unwrap_or(0), "started_at": r.get::<_, Option<i64>>(12).ok().flatten(), "done_at": r.get::<_, Option<i64>>(13).ok().flatten(), "role_name": db::row_str(r,14), "sandbox": db::row_str(r,15)})),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        let runs: Vec<Value> = {
+            let mut st = c.prepare("SELECT id,attempt,status,started_at,ended_at,exit_reason,tokens_in,tokens_out,tokens_cached,thread_id,branch,worktree,context_pack_id,pid FROM task_runs WHERE task_id=? ORDER BY attempt DESC").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "attempt": r.get::<_, i64>(1).unwrap_or(0), "status": db::row_str(r,2), "started_at": r.get::<_, Option<i64>>(3).ok().flatten(), "ended_at": r.get::<_, Option<i64>>(4).ok().flatten(), "exit_reason": r.get::<_, Option<String>>(5).ok().flatten(), "tokens_in": r.get::<_, i64>(6).unwrap_or(0), "tokens_out": r.get::<_, i64>(7).unwrap_or(0), "tokens_cached": r.get::<_, i64>(8).unwrap_or(0), "thread_id": r.get::<_, Option<String>>(9).ok().flatten(), "branch": r.get::<_, Option<String>>(10).ok().flatten(), "worktree": r.get::<_, Option<String>>(11).ok().flatten(), "context_pack_id": r.get::<_, Option<String>>(12).ok().flatten(), "pid": r.get::<_, Option<i64>>(13).ok().flatten()}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        let events: Vec<Value> = {
+            let mut st = c.prepare("SELECT id,kind,actor,payload_json,at,run_id FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 300").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": r.get::<_, i64>(0).unwrap_or(0), "kind": db::row_str(r,1), "actor": db::row_str(r,2), "payload": db::row_json(r,3, json!({})), "at": r.get::<_, i64>(4).unwrap_or(0), "run_id": db::row_str(r,5)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        let handoffs: Vec<Value> = {
+            let mut st = c.prepare("SELECT id,run_id,summary_md,files_json,tests_json,context_tokens,created_at FROM handoffs WHERE task_id=? ORDER BY created_at DESC LIMIT 5").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "run_id": db::row_str(r,1), "summary_md": db::row_str(r,2), "files": db::row_json(r,3, json!([])), "tests": db::row_json(r,4, json!({})), "context_tokens": r.get::<_, i64>(5).unwrap_or(0), "created_at": r.get::<_, i64>(6).unwrap_or(0)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        let approvals: Vec<Value> = {
+            let mut st = c.prepare("SELECT id,rpc_id,kind,request_json,risk,status,decided_at,created_at,run_id FROM approvals WHERE task_id=? ORDER BY created_at DESC LIMIT 30").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "rpc_id": r.get::<_, Option<i64>>(1).ok().flatten(), "kind": db::row_str(r,2), "request": db::row_json(r,3, json!({})), "risk": db::row_str(r,4), "status": db::row_str(r,5), "decided_at": r.get::<_, Option<i64>>(6).ok().flatten(), "created_at": r.get::<_, i64>(7).unwrap_or(0), "run_id": db::row_str(r,8)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        let packs: Vec<Value> = {
+            let mut st = c.prepare("SELECT id,version,sections_json,memory_ids_json,token_est,created_at FROM context_packs WHERE task_id=? ORDER BY created_at DESC LIMIT 5").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "version": r.get::<_, i64>(1).unwrap_or(1), "sections": db::row_json(r,2, json!({})), "memory_ids": db::row_json(r,3, json!([])), "token_est": r.get::<_, i64>(4).unwrap_or(0), "created_at": r.get::<_, i64>(5).unwrap_or(0)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        let children: Vec<Value> = {
+            let mut st = c.prepare("SELECT id,title,status FROM tasks WHERE parent_id=? AND deleted_at IS NULL ORDER BY sort ASC, created_at ASC").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        Ok(
+            json!({"task": task, "runs": runs, "events": events, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children}),
+        )
+    }
+
+    // ---------- 审批与记忆 ----------
+
+    pub fn approvals(&self, pending_only: bool) -> Value {
+        let c = self.db.lock().unwrap();
+        let sql = if pending_only {
+            "SELECT a.id,a.task_id,a.run_id,a.kind,a.request_json,a.risk,a.status,a.created_at,t.title FROM approvals a LEFT JOIN tasks t ON t.id=a.task_id WHERE a.status='pending' ORDER BY a.created_at DESC"
+        } else {
+            "SELECT a.id,a.task_id,a.run_id,a.kind,a.request_json,a.risk,a.status,a.created_at,t.title FROM approvals a LEFT JOIN tasks t ON t.id=a.task_id ORDER BY a.created_at DESC LIMIT 100"
+        };
+        let mut out = Vec::new();
+        if let Ok(mut st) = c.prepare(sql) {
+            if let Ok(rows) = st.query_map([], |r| Ok(json!({"id": db::row_str(r,0), "task_id": db::row_str(r,1), "run_id": db::row_str(r,2), "kind": db::row_str(r,3), "request": db::row_json(r,4, json!({})), "risk": db::row_str(r,5), "status": db::row_str(r,6), "created_at": r.get::<_, i64>(7).unwrap_or(0), "task_title": db::row_str(r,8)}))) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn memories(&self, project_id: Option<&str>, status: Option<&str>) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT id,scope,scope_id,kind,key,title,content,status,confidence,pinned,evidence_json,source_run_id,use_count,last_used_at,created_at,updated_at FROM memories WHERE (?1 IS NULL OR scope_id=?1 OR scope='global') AND (?2 IS NULL OR status=?2) ORDER BY CASE status WHEN 'candidate' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, pinned DESC, updated_at DESC LIMIT 300") {
+            if let Ok(rows) = st.query_map(params![project_id, status], |r| Ok(json!({"id": db::row_str(r,0), "scope": db::row_str(r,1), "scope_id": db::row_str(r,2), "kind": db::row_str(r,3), "key": db::row_str(r,4), "title": db::row_str(r,5), "content": db::row_str(r,6), "status": db::row_str(r,7), "confidence": r.get::<_, f64>(8).unwrap_or(0.5), "pinned": r.get::<_, i64>(9).unwrap_or(0) != 0, "evidence": db::row_json(r,10, json!([])), "source_run_id": r.get::<_, Option<String>>(11).ok().flatten(), "use_count": r.get::<_, i64>(12).unwrap_or(0), "last_used_at": r.get::<_, Option<i64>>(13).ok().flatten(), "created_at": r.get::<_, i64>(14).unwrap_or(0), "updated_at": r.get::<_, Option<i64>>(15).ok().flatten()}))) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn add_memory(&self, p: &Value) -> Result<Value, String> {
+        let content = p
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            return Err("记忆内容不能为空".into());
+        }
+        let scope_id = p
+            .get("scope_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kind = p
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("fact")
+            .to_string();
+        let key = p
+            .get("key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let key = if key.is_empty() {
+            slugify(p.get("title").and_then(|v| v.as_str()).unwrap_or("mem"))
+        } else {
+            key
+        };
+        let title = p
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title = if title.is_empty() {
+            trim_text(&content, 40)
+        } else {
+            title
+        };
+        let id = new_id("mem");
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,source_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![id, p.get("scope").and_then(|v| v.as_str()).unwrap_or("project"), scope_id, kind, key, title, content,
+                p.get("status").and_then(|v| v.as_str()).unwrap_or("candidate"), 0.7,
+                p.get("evidence").cloned().unwrap_or(json!([])).to_string(), p.get("source_run_id").and_then(|v| v.as_str()), now(), now()],
+        ).map_err(|e| format!("写入记忆失败: {e}"))?;
+        db::audit(
+            &c,
+            "human",
+            "memory_create",
+            &id,
+            json!({"kind": kind, "title": title}),
+        );
+        Ok(json!({"id": id}))
+    }
+
+    pub fn set_memory_status(&self, id: &str, status: &str) -> Result<(), String> {
+        if !["candidate", "active", "rejected", "expired"].contains(&status) {
+            return Err("非法状态".into());
+        }
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "UPDATE memories SET status=?, updated_at=? WHERE id=?",
+            params![status, now(), id],
+        )
+        .map_err(|e| e.to_string())?;
+        db::audit(&c, "human", "memory_status", id, json!({"status": status}));
+        Ok(())
+    }
+
+    pub fn save_handoff_as_memory(
+        &self,
+        task_id: &str,
+        kind: &str,
+        title: &str,
+        content: &str,
+    ) -> Result<Value, String> {
+        let (pid, run_id) = {
+            let c = self.db.lock().unwrap();
+            let r = c.query_row("SELECT project_id, COALESCE((SELECT id FROM task_runs WHERE task_id=? ORDER BY attempt DESC LIMIT 1),'') FROM tasks WHERE id=?", params![task_id, task_id], |r| Ok((db::row_str(r,0), db::row_str(r,1)))).map_err(|_| "任务不存在".to_string())?;
+            r
+        };
+        self.add_memory(&json!({"scope":"project","scope_id":pid,"kind":kind,"title":title,"content":content,"status":"candidate","source_run_id":run_id,"evidence":[format!("run:{run_id}"), format!("task:{task_id}")]}))
+    }
+
+    pub fn runs(&self, limit: i64) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT r.id,r.task_id,r.attempt,r.status,r.started_at,r.ended_at,r.tokens_in,r.tokens_out,r.tokens_cached,r.exit_reason,r.branch,t.title FROM task_runs r LEFT JOIN tasks t ON t.id=r.task_id ORDER BY r.started_at DESC LIMIT ?1") {
+            if let Ok(rows) = st.query_map(params![limit], |r| Ok(json!({"id": db::row_str(r,0), "task_id": db::row_str(r,1), "attempt": r.get::<_, i64>(2).unwrap_or(0), "status": db::row_str(r,3), "started_at": r.get::<_, Option<i64>>(4).ok().flatten(), "ended_at": r.get::<_, Option<i64>>(5).ok().flatten(), "tokens_in": r.get::<_, i64>(6).unwrap_or(0), "tokens_out": r.get::<_, i64>(7).unwrap_or(0), "tokens_cached": r.get::<_, i64>(8).unwrap_or(0), "exit_reason": r.get::<_, Option<String>>(9).ok().flatten(), "branch": r.get::<_, Option<String>>(10).ok().flatten(), "title": db::row_str(r,11)}))) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn audit_log(&self, limit: i64) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT at,actor,action,target,detail_json FROM audit_log ORDER BY id DESC LIMIT ?1",
+        ) {
+            if let Ok(rows) = st.query_map(params![limit], |r| Ok(json!({"at": r.get::<_, i64>(0).unwrap_or(0), "actor": db::row_str(r,1), "action": db::row_str(r,2), "target": db::row_str(r,3), "detail": db::row_json(r,4, json!({}))}))) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+}
