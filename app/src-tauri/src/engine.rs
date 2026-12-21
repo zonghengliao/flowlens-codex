@@ -202,6 +202,7 @@ const VERIFY_ERROR_MAX_CHARS: usize = 200;
 
 fn verification_error_line(output: &str) -> Option<&str> {
     let mut last_non_empty = None;
+    let mut fallback_error = None;
     for line in output
         .lines()
         .map(str::trim)
@@ -209,17 +210,15 @@ fn verification_error_line(output: &str) -> Option<&str> {
     {
         last_non_empty = Some(line);
         let lower = line.to_ascii_lowercase();
-        let is_error = [
+        let is_command_echo = line.starts_with('>') || line.starts_with('$');
+        let is_strong_error = [
             "command not found",
             "not found",
             "no such file",
-            "error",
             "fatal",
             "panic",
-            "exception",
             "traceback",
-            "failed",
-            "failure",
+            "exception",
             "denied",
             "cannot",
             "失败",
@@ -229,11 +228,18 @@ fn verification_error_line(output: &str) -> Option<&str> {
         ]
         .iter()
         .any(|marker| lower.contains(marker));
-        if is_error {
+        if !is_command_echo && is_strong_error {
             return Some(line);
         }
+        let is_fallback_error = !is_command_echo
+            && ["error", "failed", "failure"]
+                .iter()
+                .any(|marker| lower.contains(marker));
+        if fallback_error.is_none() && is_fallback_error {
+            fallback_error = Some(line);
+        }
     }
-    last_non_empty
+    fallback_error.or(last_non_empty)
 }
 
 fn verification_failure_reason(exit: &Value, cmd: &str, output: &str) -> String {
@@ -3238,6 +3244,28 @@ mod v2_tests {
         assert!(reason.contains("错误输出：sh: node: command not found"));
         assert!(!reason.contains("> app@0.1.0 test"));
         assert!(!reason.contains('\n'));
+    }
+
+    #[test]
+    fn verification_failure_reason_prefers_root_cause_over_benign_error_text() {
+        let reason = verification_failure_reason(
+            &json!(127),
+            "pnpm test",
+            "> error-app@0.1.0 test\n✓ 0 errors\nsh: node: command not found\nELIFECYCLE Test failed.",
+        );
+        assert!(reason.ends_with("；错误输出：sh: node: command not found"));
+        assert!(!reason.contains("error-app"));
+        assert!(!reason.contains("0 errors"));
+    }
+
+    #[test]
+    fn verification_failure_reason_ignores_command_echo_for_soft_error_fallback() {
+        let reason = verification_failure_reason(
+            &json!(1),
+            "pnpm test",
+            "> error-app@0.1.0 test\nunexpected response",
+        );
+        assert!(reason.ends_with("；错误输出：unexpected response"));
     }
 
     #[test]

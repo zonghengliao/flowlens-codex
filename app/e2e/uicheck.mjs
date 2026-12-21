@@ -6,7 +6,9 @@
 // 的数据 100% 来自真实后端，命令名 / 入参 / 返回结构对不上就会直接报错。
 //
 // 用法：
+//   node e2e/uicheck.mjs
 //   node e2e/uicheck.mjs [--data <数据目录>] [--out <截图目录>] [--seed] [--repo <git 仓库>]
+// 无参数（或仅指定 --out）时自动在临时数据目录创建 git 夹具仓库并播种，不写入项目仓库。
 // 退出码 0 = 全部页面渲染通过、无控制台报错；非 0 = 有失败（打印明细）。
 
 import http from 'node:http';
@@ -27,8 +29,9 @@ const flag = (n) => argv.includes(n);
 const val = (n, d) => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
 const DATA = path.resolve(val('--data', path.join(os.tmpdir(), 'flc-uicheck-' + Date.now())));
 const OUT = path.resolve(val('--out', path.join(DATA, 'shots')));
-const REPO = val('--repo', '');
-const SEED = flag('--seed');
+let REPO = val('--repo', '');
+let SEED = flag('--seed');
+const AUTO_SEED = !SEED && !flag('--data') && !flag('--repo');
 
 // ---------- 找 playwright ----------
 const PW_CANDIDATES = [
@@ -176,6 +179,18 @@ const BASE = `http://127.0.0.1:${server.address().port}/`;
 // ---------- 启动浏览器 ----------
 fs.mkdirSync(OUT, { recursive: true });
 fs.mkdirSync(DATA, { recursive: true });
+if (AUTO_SEED) {
+  REPO = path.join(DATA, 'fixture-repo');
+  fs.mkdirSync(REPO, { recursive: true });
+  const git = (args) => execFileSync('git', ['-C', REPO, ...args], { stdio: 'ignore' });
+  git(['init', '-q', '-b', 'main']);
+  git(['config', 'user.name', 'FlowLens E2E']);
+  git(['config', 'user.email', 'e2e@localhost']);
+  fs.writeFileSync(path.join(REPO, 'README.md'), '# FlowLens uicheck fixture\n');
+  git(['add', 'README.md']);
+  git(['commit', '-q', '-m', '初始化自检仓库']);
+  SEED = true;
+}
 if (SEED) await seed();
 
 const browser = await pw.chromium.launch({ channel: 'chrome', headless: true });
