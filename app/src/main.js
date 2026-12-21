@@ -699,8 +699,22 @@ function renderDrawer() {
     _htmlCache.delete(wrap);
     return;
   }
+  // 外壳（遮罩 + 抽屉容器）只建一次：实时事件触发重绘时只换内容，不重放滑入/淡入动画，也不丢滚动位置
+  if (!wrap.querySelector('.drawer')) {
+    wrap.className = 'open';
+    wrap.innerHTML = '<div class="drawer-mask" data-act="close-drawer"></div><div class="drawer"><div class="drawer-head"></div><div class="tabs"></div><div class="drawer-body"></div></div>';
+    _htmlCache.delete(wrap);
+  }
+  const headEl = wrap.querySelector('.drawer-head');
+  const tabsEl = wrap.querySelector('.tabs');
+  const bodyEl = wrap.querySelector('.drawer-body');
   const d = S.detail;
-  if (!d) { wrap.className = 'open'; setHtml(wrap, `<div class="drawer-mask" data-act="close-drawer"></div><div class="drawer"><div class="empty">加载中…</div></div>`); return; }
+  if (!d) {
+    setHtml(headEl, '<div class="drawer-top"><h2>加载中…</h2><button class="xbtn" data-act="close-drawer">' + IC.x + '</button></div>');
+    setHtml(tabsEl, '');
+    setHtml(bodyEl, '<div class="empty">加载中…</div>');
+    return;
+  }
   const t = d.task;
   const tabs = [['overview', '概览'], ['runs', `运行 ${d.runs.length}`], ['events', `事件 ${d.events.length}`], ['handoff', `交接包 ${d.handoffs.length}`], ['approvals', `审批 ${d.approvals.length}`]];
   let body = '';
@@ -719,18 +733,11 @@ function renderDrawer() {
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
 
-  const html = `<div class="drawer-mask" data-act="close-drawer"></div>
-  <div class="drawer">
-    <div class="drawer-head">
-      <div class="drawer-top"><h2>${esc(t.title)}</h2><button class="xbtn" data-act="close-drawer">${IC.x}</button></div>
+  setHtml(headEl, `<div class="drawer-top"><h2>${esc(t.title)}</h2><button class="xbtn" data-act="close-drawer">${IC.x}</button></div>
       <div class="drawer-id">${statusPill(st)}<span>${esc(t.id)}</span><span>·</span><span>${ROLE_ICON[t.role_id] || '🤖'} ${esc(t.role_name || '')}</span><span>·</span><span>沙箱 ${esc(t.sandbox || '')}</span></div>
-      <div class="drawer-actions">${acts}</div>
-    </div>
-    <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${S.drawerTab === k ? 'on' : ''}" data-act="drawer-tab" data-tab="${k}">${l}</button>`).join('')}</div>
-    <div class="drawer-body">${body}</div>
-  </div>`;
-  wrap.className = 'open';
-  setHtml(wrap, html);
+      <div class="drawer-actions">${acts}</div>`);
+  setHtml(tabsEl, tabs.map(([k, l]) => `<button class="tab ${S.drawerTab === k ? 'on' : ''}" data-act="drawer-tab" data-tab="${k}">${l}</button>`).join(''));
+  setHtml(bodyEl, body);
 }
 
 function drawerOverview(d) {

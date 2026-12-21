@@ -352,16 +352,9 @@ impl Engine {
             .unwrap_or(Value::Null);
         let db_path = db::data_dir().join("flowlens-codex.db");
         let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-        let codex_bin = get_setting(&c, "codex_bin")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("FLC_CODEX_BIN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_else(|| "codex".into());
         drop(c);
+        // 与派发走同一套解析（设置 > 环境变量 > 自动找），否则界面会误报「codex 不可用」
+        let codex_bin = self.codex_bin();
         json!({
             "counts": counts, "projects": projects, "pending_approvals": pending_approvals,
             "pending_memories": pending_memories, "done_today": done_today,
