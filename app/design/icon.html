@@ -1,0 +1,45 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:transparent}
+body{width:1024px;height:1024px;display:grid;place-items:center}
+svg{width:1024px;height:1024px;display:block}
+</style></head><body>
+<!-- FlowLens Codex 应用图标：暗夜底 + 霓虹镜片双环 + 代码括号，与 Hermes 版（蓝色方块+流程线）区分开 -->
+<svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B1224"/>
+      <stop offset="0.55" stop-color="#121A33"/>
+      <stop offset="1" stop-color="#1B2247"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="0.55" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#f472b6"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#818cf8" stop-opacity="0.55"/>
+      <stop offset="0.6" stop-color="#22d3ee" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#sh)"><rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/></g>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="none" stroke="#2C3558" stroke-width="6"/>
+  <circle cx="512" cy="512" r="360" fill="url(#halo)"/>
+  <circle cx="512" cy="512" r="252" fill="none" stroke="url(#ring)" stroke-width="44"/>
+  <circle cx="512" cy="512" r="154" fill="none" stroke="url(#ring)" stroke-width="20" opacity="0.55"/>
+  <path d="M512 260 A252 252 0 0 1 764 512" fill="none" stroke="#67e8f9" stroke-width="44" stroke-linecap="round"/>
+  <circle cx="512" cy="512" r="62" fill="#e879f9" filter="url(#glow)"/>
+  <g fill="none" stroke="#E8ECF8" stroke-width="20" stroke-linecap="round" stroke-linejoin="round" opacity="0.92">
+    <path d="M760 742 l-46 40 46 40"/>
+    <path d="M822 742 l46 40 -46 40"/>
+  </g>
+</svg>
+</body></html>
