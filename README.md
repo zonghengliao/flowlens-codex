@@ -92,7 +92,7 @@ flc memories --project <prj>              # 记忆（--status candidate|active�
 ## 测试
 
 ```bash
-cd app && node --test tests/          # 前端纯函数单测
+cd app && node --test               # 前端纯函数单测
 cargo test --lib --offline            # 需要在 app/src-tauri 下执行；Rust 单测（串行执行）
 cargo check --offline --all-targets
 ```

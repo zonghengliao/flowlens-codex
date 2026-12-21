@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  esc, fmtNum, fmtDuration, relTime, STATUS, groupBoard, sortTasksByTree, summarizeApproval,
+  esc, fmtNum, fmtDuration, relTime, relTimeStable, STATUS, groupBoard, sortTasksByTree, summarizeApproval,
   describeEvent, memKindLabel, approvalStatusLabel,
 } from '../src/fmt.js';
 
@@ -31,6 +31,14 @@ test('relTime 相对时间', () => {
   assert.equal(relTime(now - 7200, now), '2 小时前');
   assert.equal(relTime(now - 200000, now), '2 天前');
   assert.equal(relTime(0), '—');
+});
+
+test('relTimeStable 一分钟内不逐秒变化', () => {
+  const now = 1000000;
+  assert.equal(relTimeStable(now - 1, now), '刚刚');
+  assert.equal(relTimeStable(now - 59, now), '刚刚');
+  assert.equal(relTimeStable(now - 300, now), '5 分钟前');
+  assert.equal(relTimeStable(0), '—');
 });
 
 test('groupBoard 合并 todo/ready 与 done/cancelled', () => {

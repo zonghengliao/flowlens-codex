@@ -31,6 +31,12 @@ export function relTime(tsSec, nowSec = Date.now() / 1000) {
   return `${Math.floor(d / 86400)} 天前`;
 }
 
+export function relTimeStable(tsSec, nowSec = Date.now() / 1000) {
+  if (!tsSec) return '—';
+  if (Math.floor(nowSec - tsSec) < 60) return '刚刚';
+  return relTime(tsSec, nowSec);
+}
+
 export function clockTime(tsSec) {
   if (!tsSec) return '—';
   const d = new Date(tsSec * 1000);

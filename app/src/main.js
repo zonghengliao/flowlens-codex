@@ -1,6 +1,6 @@
 // FlowLens Codex · 前端应用（原生 ES 模块，无框架运行时）
 import {
-  esc, fmtNum, fmtDuration, relTime, clockTime, STATUS, RUN_STATUS, ROLE_ICON, KIND_ICON,
+  esc, fmtNum, fmtDuration, relTimeStable, clockTime, STATUS, RUN_STATUS, ROLE_ICON, KIND_ICON,
   groupBoard, sortTasksByTree, summarizeApproval, describeEvent, memKindLabel, approvalStatusLabel,
 } from './fmt.js';
 
@@ -50,6 +50,19 @@ const S = {
 };
 
 // ---------- 基础设施 ----------
+
+// 渲染缓存：定时刷新（2.2s）时如果生成的 HTML 一模一样就不重写 DOM。
+// 整块 innerHTML 重建会重置 CSS 动画（脉冲点、雷达扫描、页面入场淡入）、
+// 关掉用户正点开的 select、丢掉选中文字——看起来就是整页「一闪一闪」。
+const _htmlCache = new WeakMap();
+function setHtml(el, html) {
+  const node = typeof el === 'string' ? document.getElementById(el) : el;
+  if (!node) return false;
+  if (_htmlCache.get(node) === html) return false;
+  _htmlCache.set(node, html);
+  node.innerHTML = html;
+  return true;
+}
 
 function toast(msg, kind = '') {
   const el = document.createElement('div');
@@ -103,6 +116,7 @@ async function tick(force = false) {
     await refreshPageData();
     renderChrome();
     renderMain();
+    if (S.page === 'overview') updateElapsed();
     if (S.drawerId) renderDrawer();
     if (S.page === 'overview') updateLiveFeed();
   } catch (e) {
@@ -118,28 +132,28 @@ function renderChrome() {
   const p = project();
   const ps = document.getElementById('projSwitch');
   if (S.projects.length === 0) {
-    ps.innerHTML = `<div class="proj-pill"><span class="dot bad"></span><span>尚未登记项目</span></div>`;
+    setHtml(ps, `<div class="proj-pill"><span class="dot bad"></span><span>尚未登记项目</span></div>`);
   } else {
     const opts = S.projects.map((x) => `<option value="${esc(x.id)}" ${x.id === S.projectId ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
-    ps.innerHTML = `<div class="proj-pill" title="${esc(p ? p.repo_path : '')}"><span class="dot ${p && p.repo_ok ? '' : 'bad'}"></span><select id="projSelect">${opts}</select><span class="path">${esc(p ? p.repo_path : '')}</span></div>`;
+    setHtml(ps, `<div class="proj-pill" title="${esc(p ? p.repo_path : '')}"><span class="dot ${p && p.repo_ok ? '' : 'bad'}"></span><select id="projSelect">${opts}</select><span class="path">${esc(p ? p.repo_path : '')}</span></div>`);
   }
-  document.getElementById('topRight').innerHTML = `
+  setHtml('topRight', `
     <span class="ver-chip" title="Codex 引擎版本">codex ${esc(S.boot?.codex_version || '…')}</span>
-    <button class="ibtn" data-act="refresh" title="刷新">${IC.refresh}</button>`;
+    <button class="ibtn" data-act="refresh" title="刷新">${IC.refresh}</button>`);
 
   const b = S.boot || { counts: {}, pending_approvals: 0, pending_memories: 0 };
-  document.getElementById('nav').innerHTML = NAV.map((n) => {
+  setHtml('nav', NAV.map((n) => {
     let badge = '';
     if (n.badge === 'approvals' && b.pending_approvals > 0) badge = `<span class="nav-badge amber">${b.pending_approvals}</span>`;
     if (n.badge === 'memories' && b.pending_memories > 0) badge = `<span class="nav-badge">${b.pending_memories}</span>`;
     return `<button class="nav-item ${S.page === n.id ? 'on' : ''}" data-act="nav" data-page="${n.id}">${n.icon}<span class="lbl">${n.label}</span>${badge}</button>`;
-  }).join('');
+  }).join(''));
 
   const run = b.active_run;
-  document.getElementById('sideFoot').innerHTML = `
+  setHtml('sideFoot', `
     <div><span class="live-dot ${run ? 'on' : ''}"></span>${run ? '引擎运行中' : '引擎待命'}</div>
     <div>WIP 上限 <b>${b.wip_limit ?? 1}</b> · 自动派发 <b>${b.auto_dispatch ? '开' : '关'}</b></div>
-    <div title="数据目录：${esc(b.data_dir || '')}">数据 <b>${esc(b.data_dir || '')}</b></div>`;
+    <div title="数据目录：${esc(b.data_dir || '')}">数据 <b>${esc(b.data_dir || '')}</b></div>`);
 }
 
 // ---------- 页面分发 ----------
@@ -156,8 +170,14 @@ function renderMain() {
     case 'activity': html = renderActivity(); break;
   }
   const sc = el.scrollTop;
-  el.innerHTML = html;
+  if (!setHtml(el, html)) return;
   el.scrollTop = sc;
+  // 只有切换页面才播放入场淡入；数据刷新时不播，否则整页每 2.2s 淡一次＝闪屏
+  if (S.page !== S.animPage) {
+    S.animPage = S.page;
+    const first = el.firstElementChild;
+    if (first) first.classList.add('anim-in');
+  }
 }
 
 // ---------- 总览 ----------
@@ -199,8 +219,6 @@ function renderOverview() {
 
   let runHtml = '';
   if (ar) {
-    const startedMs = (ar.started_at || 0) * 1000;
-    const elapsed = Math.max(0, (Date.now() - startedMs) / 1000);
     const live = S.live.runId === ar.id ? S.live.text : '';
     runHtml = `
     <div class="run-info">
@@ -211,7 +229,7 @@ function renderOverview() {
         <span class="chip">${esc(RUN_STATUS[ar.status] || ar.status)}</span>
       </div>
       <div class="kv">
-        <div class="item"><div class="kk">已运行</div><div class="vv" id="elapsed">${fmtDuration(elapsed)}</div></div>
+        <div class="item"><div class="kk">已运行</div><div class="vv" id="elapsed" data-start="${ar.started_at || 0}"></div></div>
         <div class="item"><div class="kk">输入 tokens</div><div class="vv">${fmtNum(ar.tokens_in)}</div></div>
         <div class="item"><div class="kk">输出 tokens</div><div class="vv">${fmtNum(ar.tokens_out)}</div></div>
         <div class="item"><div class="kk">缓存命中</div><div class="vv">${fmtNum(ar.tokens_cached)}</div></div>
@@ -256,7 +274,7 @@ function renderOverview() {
     return `<div class="act" ${a.task_id ? `data-act="open-task" data-id="${esc(a.task_id)}"` : ''}>
       <div class="ic">${ic}</div>
       <div class="body"><div class="t1">${esc(a.task_title || '系统')} · ${esc(describeEvent(a.kind, a.payload))}</div><div class="t2">${esc(a.kind)} · ${esc(a.actor)}</div></div>
-      <div class="time">${esc(relTime(a.at))}</div>
+      <div class="time">${esc(relTimeStable(a.at))}</div>
     </div>`;
   }).join('') || '<div class="empty">还没有活动记录</div>';
 
@@ -275,6 +293,14 @@ function renderOverview() {
     ${statsHtml}
     <div class="ov-grid">${runCard}${actCard}</div>
   </div>`;
+}
+
+// 已运行时长：单独用 1s 定时器写 textContent，不参与整体重建（否则每次刷新都变、整页重绘）
+function updateElapsed() {
+  const el = document.getElementById('elapsed');
+  if (!el) return;
+  const st = Number(el.dataset.start || 0);
+  if (st > 0) el.textContent = fmtDuration(Math.max(0, Date.now() / 1000 - st));
 }
 
 function updateLiveFeed() {
@@ -305,7 +331,7 @@ function taskCard(t) {
       ${childInfo}
       ${t.acceptance?.length ? `<span class="chip">${t.acceptance.length} 条验收</span>` : ''}
     </div>
-    <div class="tfoot"><span>${esc(relTime(t.last_run_started || t.created_at))}</span>${tokens}</div>
+    <div class="tfoot"><span>${esc(relTimeStable(t.last_run_started || t.created_at))}</span>${tokens}</div>
   </div>`;
 }
 
@@ -381,7 +407,7 @@ function renderMemory() {
     return `<div class="mem ${esc(m.status)}">
       <div class="mh"><span class="chip ${m.status === 'candidate' ? 'amber' : m.status === 'active' ? 'cyan' : ''}">${memKindLabel(m.kind)}</span><span class="mtitle">${esc(m.title)}</span>${m.pinned ? '<span class="chip pink">置顶</span>' : ''}</div>
       <div class="mcontent">${esc(m.content)}</div>
-      <div class="mfoot"><span>${m.scope === 'global' ? '全局' : '项目'}</span><span>置信 ${Math.round((m.confidence || 0) * 100)}%</span><span>被引用 ${m.use_count || 0} 次</span><span>${esc(relTime(m.updated_at || m.created_at))}</span></div>
+      <div class="mfoot"><span>${m.scope === 'global' ? '全局' : '项目'}</span><span>置信 ${Math.round((m.confidence || 0) * 100)}%</span><span>被引用 ${m.use_count || 0} 次</span><span>${esc(relTimeStable(m.updated_at || m.created_at))}</span></div>
       <div class="macts">${acts}</div>
     </div>`;
   }).join('') || `<div class="glass empty" style="grid-column:1/-1;padding:50px 20px">这里空着。候选记忆可从任务交接包里一键沉淀，或点右上角手动添加。</div>`;
@@ -429,9 +455,13 @@ function renderActivity() {
 
 function renderDrawer() {
   const wrap = document.getElementById('drawerWrap');
-  if (!S.drawerId) { wrap.className = ''; wrap.innerHTML = ''; return; }
+  if (!S.drawerId) {
+    if (wrap.innerHTML || wrap.className) { wrap.className = ''; wrap.innerHTML = ''; }
+    _htmlCache.delete(wrap);
+    return;
+  }
   const d = S.detail;
-  if (!d) { wrap.className = 'open'; wrap.innerHTML = `<div class="drawer-mask" data-act="close-drawer"></div><div class="drawer"><div class="empty">加载中…</div></div>`; return; }
+  if (!d) { wrap.className = 'open'; setHtml(wrap, `<div class="drawer-mask" data-act="close-drawer"></div><div class="drawer"><div class="empty">加载中…</div></div>`); return; }
   const t = d.task;
   const tabs = [['overview', '概览'], ['runs', `运行 ${d.runs.length}`], ['events', `事件 ${d.events.length}`], ['handoff', `交接包 ${d.handoffs.length}`], ['approvals', `审批 ${d.approvals.length}`]];
   let body = '';
@@ -450,8 +480,7 @@ function renderDrawer() {
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
 
-  wrap.className = 'open';
-  wrap.innerHTML = `<div class="drawer-mask" data-act="close-drawer"></div>
+  const html = `<div class="drawer-mask" data-act="close-drawer"></div>
   <div class="drawer">
     <div class="drawer-head">
       <div class="drawer-top"><h2>${esc(t.title)}</h2><button class="xbtn" data-act="close-drawer">${IC.x}</button></div>
@@ -461,6 +490,8 @@ function renderDrawer() {
     <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${S.drawerTab === k ? 'on' : ''}" data-act="drawer-tab" data-tab="${k}">${l}</button>`).join('')}</div>
     <div class="drawer-body">${body}</div>
   </div>`;
+  wrap.className = 'open';
+  setHtml(wrap, html);
 }
 
 function drawerOverview(d) {
@@ -732,10 +763,9 @@ async function init() {
     return;
   }
   setInterval(() => tick(), 2200);
+  updateElapsed();
   setInterval(() => {
-    const el = document.getElementById('elapsed');
-    const ar = S.boot?.active_run;
-    if (el && ar && ar.started_at) el.textContent = fmtDuration(Math.max(0, Date.now() / 1000 - ar.started_at));
+    updateElapsed();
     if (S.live.runId && S.boot?.active_run && S.live.runId !== S.boot.active_run.id) { S.live = { runId: null, text: '' }; }
   }, 1000);
   startStars();

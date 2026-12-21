@@ -220,6 +220,26 @@ try {
   await shot('01-overview');
   report.push('指挥中心 ✓');
 
+  // 闪烁回归：静置 7 秒（≥3 个 2.2s 刷新周期），#main 不应被整块重建
+  const churn = await page.evaluate(async () => {
+    const el = document.getElementById('main');
+    const first = el.firstElementChild;
+    let n = 0;
+    const mo = new MutationObserver((ms) => {
+      for (const m of ms) if (m.type === 'childList' && m.target === el) n++;
+    });
+    mo.observe(el, { childList: true });
+    await new Promise((r) => setTimeout(r, 7000));
+    mo.disconnect();
+    return { n, same: el.firstElementChild === first };
+  });
+  if (churn.n > 0 || !churn.same) {
+    failed = true;
+    report.push(`整页反复重建（闪烁）：7 秒内 ${churn.n} 次`);
+  } else {
+    report.push('静置 7s 无整页重建 ✓（不闪烁）');
+  }
+
   // 2) 任务看板
   await gotoPage('board');
   await waitText('任务看板');
