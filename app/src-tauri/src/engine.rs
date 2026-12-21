@@ -35,7 +35,101 @@ pub fn codex_version_for(bin: &str) -> String {
 }
 
 pub fn codex_version() -> String {
-    codex_version_for("codex")
+    codex_version_for(&resolve_codex_bin().unwrap_or_else(|| "codex".into()))
+}
+
+fn is_exec_file(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// 在候选路径里找第一个存在的可执行文件
+fn find_codex_in(cands: &[PathBuf]) -> Option<String> {
+    cands
+        .iter()
+        .find(|p| is_exec_file(p))
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// 自动解析 codex 可执行文件：先查 PATH，再查常见安装位置。
+/// GUI 启动的 app PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，默认找不到 ~/.local/bin/codex。
+pub fn resolve_codex_bin() -> Option<String> {
+    let exe = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if !dir.as_os_str().is_empty() {
+                cands.push(dir.join(exe));
+            }
+        }
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var) {
+            if home.trim().is_empty() {
+                continue;
+            }
+            for sub in [".local/bin", ".codex/bin", ".cargo/bin", ".npm-global/bin"] {
+                cands.push(PathBuf::from(&home).join(sub).join(exe));
+            }
+        }
+    }
+    let sys_dirs: &[&str] = if cfg!(windows) {
+        &[]
+    } else if cfg!(target_os = "macos") {
+        &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    } else {
+        &["/usr/local/bin", "/usr/bin"]
+    };
+    for d in sys_dirs {
+        cands.push(PathBuf::from(d).join(exe));
+    }
+    find_codex_in(&cands)
+}
+
+/// 子进程 PATH：把 codex 所在目录 + 常见 bin 目录补进 PATH。
+/// GUI 启动的 app 子进程 PATH 很干净，不补的话 codex 里跑 pnpm/cargo 会 command not found。
+pub fn child_path(bin: &str) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    let binp = Path::new(bin.trim());
+    if let Some(par) = binp.parent() {
+        if !par.as_os_str().is_empty() {
+            dirs.push(par.to_string_lossy().to_string());
+        }
+    }
+    let mut home_dirs: Vec<String> = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var) {
+            if home.trim().is_empty() {
+                continue;
+            }
+            for sub in [".local/bin", ".cargo/bin", ".hermes/bin"] {
+                home_dirs.push(PathBuf::from(&home).join(sub).to_string_lossy().to_string());
+            }
+        }
+    }
+    dirs.extend(home_dirs);
+    if cfg!(target_os = "macos") {
+        dirs.push("/opt/homebrew/bin".into());
+        dirs.push("/opt/homebrew/sbin".into());
+        dirs.push("/usr/local/bin".into());
+    } else if cfg!(windows) {
+        dirs.push("C:\\Program Files\\Git\\cmd".into());
+    }
+    if let Ok(cur) = std::env::var("PATH") {
+        if !cur.trim().is_empty() {
+            dirs.push(cur);
+        }
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut seen: Vec<String> = Vec::new();
+    for d in dirs {
+        for part in d.split(sep) {
+            let t = part.trim();
+            if !t.is_empty() && !seen.iter().any(|s| s == t) {
+                seen.push(t.to_string());
+            }
+        }
+    }
+    seen.join(sep)
 }
 
 /// 默认调用的模型参数：FlowLens 的任务卡固定用 DeepSeek 官方 flash（可在设置页改）
@@ -2093,11 +2187,17 @@ impl Engine {
                 return b.trim().to_string();
             }
         }
-        let c = self.db.lock().unwrap();
-        get_setting(&c, "codex_bin")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "codex".into())
+        let saved = {
+            let c = self.db.lock().unwrap();
+            get_setting(&c, "codex_bin")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(s) = saved {
+            return s;
+        }
+        // 没填就自动找（GUI 启动的 app PATH 里没有 ~/.local/bin，裸 "codex" 会 spawn 失败）
+        resolve_codex_bin().unwrap_or_else(|| "codex".into())
     }
 
     /// 生效的 codex 额外参数：FLC_CODEX_ARGS > 设置 codex_args > 默认（深索 flash）
@@ -2710,5 +2810,31 @@ mod v2_tests {
         );
         assert_eq!(c3, "说明");
         assert_eq!(t3[0]["role_id"], "role-dev");
+    }
+
+    #[test]
+    fn resolve_codex_bin_picks_first_existing_candidate() {
+        let dir = std::env::temp_dir().join(format!("flc-bin-{}", new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("codex");
+        std::fs::write(&f, "#!/bin/sh\n").unwrap();
+        let miss = dir.join("nope");
+        assert_eq!(
+            find_codex_in(&[miss.clone(), f.clone()]),
+            Some(f.to_string_lossy().to_string())
+        );
+        assert_eq!(find_codex_in(&[miss]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_path_prepends_bin_dir_and_keeps_raw_path_entries() {
+        let p = child_path("/tmp/fakebin/codex");
+        let parts: Vec<&str> = p.split(if cfg!(windows) { ';' } else { ':' }).collect();
+        assert_eq!(parts[0], "/tmp/fakebin");
+        if cfg!(target_os = "macos") {
+            assert!(parts.contains(&"/opt/homebrew/bin"));
+        }
+        assert!(resolve_codex_bin().is_some() || std::env::var("PATH").is_err());
     }
 }

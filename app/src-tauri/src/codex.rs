@@ -60,6 +60,7 @@ pub fn exec_once(
     use std::time::Instant;
     let out_file = std::env::temp_dir().join(format!("{}.txt", new_id("chat")));
     let mut cmd = Command::new(bin);
+    cmd.env("PATH", crate::engine::child_path(bin));
     cmd.arg("exec")
         .arg("--skip-git-repo-check")
         .arg("--sandbox")
@@ -207,6 +208,7 @@ pub fn spawn(args: SpawnArgs) -> Result<CodexSession, String> {
         args.bin.clone()
     };
     let mut cmd = Command::new(&bin);
+    cmd.env("PATH", crate::engine::child_path(&bin));
     cmd.arg("app-server");
     // 额外参数（由引擎按「环境变量 FLC_CODEX_ARGS > 设置 codex_args > 默认深索 flash」解析后传入）
     for a in &args.extra_args {

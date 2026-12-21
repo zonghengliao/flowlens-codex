@@ -495,7 +495,9 @@ function taskCard(t) {
       ${childInfo}
       ${t.acceptance?.length ? `<span class="chip">${t.acceptance.length} 条验收</span>` : ''}
     </div>
+    ${t.status === 'blocked' ? `<div class="tblock" title="${esc(t.blocker_reason || '')}">${esc(String(t.blocker_reason || '已阻塞，可直接重新派发').slice(0, 90))}</div>` : ''}
     <div class="tfoot"><span>${esc(relTimeStable(t.last_run_started || t.created_at))}</span>${tokens}</div>
+    ${t.status === 'blocked' ? `<button class="btn primary sm card-retry" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>` : ''}
   </div>`;
 }
 

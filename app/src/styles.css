@@ -597,6 +597,8 @@ details .prose { margin-top: 8px; background: var(--well); border-radius: 14px; 
 .tcard .tt { font-size: 13px; font-weight: 600; line-height: 1.48; color: var(--ink); margin-bottom: 8px; word-break: break-word; }
 .tcard .tmeta { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 8px; }
 .tcard .tfoot { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 10.5px; color: var(--muted); }
+.tcard .tblock { font-size: 10.5px; line-height: 1.45; color: var(--ink-3); margin: 0 0 8px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-word; }
+.tcard .card-retry { margin-top: 9px; width: 100%; justify-content: center; }
 .tcard .tfoot .r { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ────────── 审批 ────────── */
