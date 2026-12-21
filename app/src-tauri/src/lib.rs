@@ -98,6 +98,12 @@ fn review_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn reopen_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.reopen_task(&s(&payload, "task_id"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
 fn cancel_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.cancel_task(&s(&payload, "task_id"))?;
     Ok(json!({"ok": true}))
@@ -294,6 +300,7 @@ pub fn run() {
             approve_approval,
             review_task,
             cancel_task,
+            reopen_task,
             list_approvals,
             list_memories,
             add_memory,
@@ -507,6 +514,50 @@ mod tests {
             .unwrap();
         let det = eng.task_detail(t["id"].as_str().unwrap()).unwrap();
         assert_eq!(det["task"]["status"], "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_task_can_reopen_to_todo() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let p = eng
+            .create_project(&serde_json::json!({"name":"p1","repo_path":repo.to_string_lossy()}))
+            .unwrap();
+        let id = p["id"].as_str().unwrap().to_string();
+        let t = eng
+            .create_task(&serde_json::json!({"project_id":id,"title":"t1"}))
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        eng.cancel_task(&tid).unwrap();
+        assert_eq!(
+            eng.task_detail(&tid).unwrap()["task"]["status"],
+            "cancelled"
+        );
+        // 非 cancelled 状态不允许移回待办
+        eng.reopen_task(&tid).unwrap();
+        assert_eq!(eng.task_detail(&tid).unwrap()["task"]["status"], "todo");
+        assert!(eng.reopen_task(&tid).is_err());
+        // 级联：取消父任务会把子任务一起取消，移回待办也一起带回
+        let ch = eng
+            .create_task(&serde_json::json!({"project_id":id,"title":"child","parent_id":tid}))
+            .unwrap();
+        let cid = ch["id"].as_str().unwrap().to_string();
+        eng.cancel_task(&tid).unwrap();
+        assert_eq!(
+            eng.task_detail(&cid).unwrap()["task"]["status"],
+            "cancelled"
+        );
+        eng.reopen_task(&tid).unwrap();
+        assert_eq!(eng.task_detail(&cid).unwrap()["task"]["status"], "todo");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -83,6 +83,7 @@ function invokeMap(cmd, p = {}) {
     case 'interrupt_run': return cli(['interrupt', '--run', s(p.run_id)]);
     case 'review_task': return cli(['review', '--id', s(p.task_id), ...(p.pass ? ['--pass'] : []), ...opt('--note', p.note)]);
     case 'cancel_task': return cli(['cancel', '--id', s(p.task_id)]);
+    case 'reopen_task': return cli(['reopen', '--id', s(p.task_id)]);
     case 'approve_approval': return cli(['approve', '--approval', s(p.approval_id), '--decision', s(p.decision || 'accept')]);
     case 'list_approvals': return cli(['approvals', ...(p.pending_only ? ['--pending'] : [])]);
     case 'list_memories': return cli(['memories', ...opt('--project', p.project_id)]);
@@ -425,10 +426,21 @@ try {
     if (inDone) throw new Error('已取消的任务不该出现在「已完成」列');
     const inCancel = page.locator('.col-cancelled .tcard').filter({ hasText: after.task.title });
     if (!(await inCancel.count())) throw new Error('已取消的任务没有出现在「已取消」列');
-    const retryBtn = inCancel.first().locator('[data-act="dispatch"]');
-    if (!(await retryBtn.count())) throw new Error('已取消的任务没有「重新派发」按钮');
     await shot('03-board-cancelled');
-    report.push('已取消独立一列 + 可重新派发 ✓');
+    report.push('已取消独立一列 ✓');
+    // 已取消的任务可以移回待办
+    const reopenBtn = inCancel.first().locator('[data-act="reopen-task"]');
+    if (!(await reopenBtn.count())) throw new Error('已取消的任务没有「移回待办」按钮');
+    await reopenBtn.click();
+    await page.waitForTimeout(900);
+    const afterReopen = cli(['task', '--id', cancelId]);
+    if (afterReopen.task?.status !== 'todo') throw new Error(`移回待办没生效，当前状态 ${afterReopen.task?.status}`);
+    const inTodo = page.locator('.col-todo .tcard').filter({ hasText: after.task.title });
+    if (!(await inTodo.count())) throw new Error('移回待办后没有出现在待办列');
+    const inCancel2 = await page.locator('.col-cancelled .tcard').filter({ hasText: after.task.title }).count();
+    if (inCancel2) throw new Error('移回待办后仍在已取消列');
+    await shot('03-board-reopened');
+    report.push('已取消任务移回待办 ✓');
     // 「重新派发」后端预检放行（cancelled 可派发）由 Rust 侧和 CLI 探针单独验证，这里只点按钮不真的起 codex
   }
   // 关抽屉（点遮罩或 Esc）

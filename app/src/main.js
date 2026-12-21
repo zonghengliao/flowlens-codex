@@ -561,7 +561,7 @@ function taskCard(t) {
     ${t.status === 'blocked' ? `<div class="tblock" title="${esc(t.blocker_reason || '')}">${esc(String(t.blocker_reason || '已阻塞，可直接重新派发').slice(0, 90))}</div>` : ''}
     <div class="tfoot"><span>${esc(relTimeStable(t.last_run_started || t.created_at))}</span>${tokens}</div>
     ${t.status === 'blocked' ? `<button class="btn primary sm card-retry" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>` : ''}
-    ${t.status === 'cancelled' ? `<button class="btn ghost sm card-retry" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>` : ''}
+    ${t.status === 'cancelled' ? `<button class="btn ghost sm card-retry" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button>` : ''}
   </div>`;
 }
 
@@ -795,7 +795,7 @@ function renderDrawer() {
   let acts = '';
   if (st === 'todo' || st === 'ready') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 派发</button>`;
   if (st === 'blocked') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
-  if (st === 'cancelled') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
+  if (st === 'cancelled') acts += `<button class="btn primary sm" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button><button class="btn ghost sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
   if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
@@ -1154,6 +1154,10 @@ async function act(name, el, ev) {
       break;
     }
     case 'reject': openRejectModal(id); break;
+    case 'reopen-task': {
+      try { await inv('reopen_task', { task_id: id }); toast('已移回待办', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
     case 'cancel-task': {
       if (!(await askConfirm('取消这个任务？未完成的子任务会一起取消。', { title: '取消任务', okLabel: '取消任务' }))) break;
       try { await inv('cancel_task', { task_id: id }); toast('已取消', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }

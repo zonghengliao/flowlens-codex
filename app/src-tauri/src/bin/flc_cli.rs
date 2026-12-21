@@ -69,7 +69,8 @@ fn main() {
             .map(|_| json!({"ok": true})),
         "cancel" => eng
             .cancel_task(&arg(&args, "--id").unwrap_or_default())
-            .map(|_| json!({"ok": true})),
+            .map(|_| json!({"ok": true}))
+            .map_err(|e| format!("错误: {e}")),
         "memory-status" => eng
             .set_memory_status(
                 &arg(&args, "--id").unwrap_or_default(),
@@ -106,6 +107,10 @@ fn main() {
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(300),
         )),
+        "reopen" => eng
+            .reopen_task(&arg(&args, "--id").unwrap_or_default())
+            .map(|_| json!({"ok": true}))
+            .map_err(|e| format!("错误: {e}")),
         "dispatch" => {
             // 独立进程一退出，派发起的会话线程就跟着没了，任务会永远卡在 running。
             // 所以 CLI 的 dispatch 与 run 同义：派发并等到任务离开 running 再返回。

@@ -1858,6 +1858,38 @@ impl Engine {
         Ok(())
     }
 
+    /// 把已取消的任务移回待办（cancelled → todo），之后可重新派发
+    pub fn reopen_task(&self, task_id: &str) -> Result<(), String> {
+        let c = self.db.lock().unwrap();
+        let status: String = c
+            .query_row(
+                "SELECT status FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        if status != "cancelled" {
+            return Err(format!("只有已取消的任务能移回待办，当前状态为 {status}"));
+        }
+        // 取消时子任务是级联取消的，移回待办也把被级联取消的子孙一起带回待办
+        let t = now();
+        c.execute(
+            "WITH RECURSIVE sub(id) AS (
+                SELECT id FROM tasks WHERE id=?1 AND deleted_at IS NULL
+                UNION ALL
+                SELECT ch.id FROM tasks ch JOIN sub ON ch.parent_id=sub.id
+                 WHERE ch.status='cancelled' AND ch.deleted_at IS NULL
+             )
+             UPDATE tasks SET status='todo', updated_at=?2
+              WHERE id IN (SELECT id FROM sub)",
+            params![task_id, t],
+        )
+        .map_err(|e| e.to_string())?;
+        db::event(&c, Some(task_id), None, "reopened", "human", json!({}));
+        db::audit(&c, "human", "task_reopen", task_id, json!({}));
+        Ok(())
+    }
+
     pub fn set_auto_dispatch(&self, on: bool) {
         let c = self.db.lock().unwrap();
         db::set_setting(&c, "auto_dispatch", if on { "true" } else { "false" });
