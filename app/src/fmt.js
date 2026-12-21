@@ -63,7 +63,7 @@ export const ROLE_ICON = { 'role-architect': '🧭', 'role-dev': '⚡', 'role-qa
 
 export const KIND_ICON = {
   created: '✨', dispatch: '🚀', running: '⚡', item: '💬', item_started: '…', turn: '🏁', turn_started: '▶️',
-  self_fix: '🔁', verify_start: '🔬', verify: '🧪', handoff: '📦', run_end: '⏹️', accepted: '✅', rejected: '↩️', cancelled: '🗑️', reopened: '📥',
+  updated: '✏️', self_fix: '🔁', verify_start: '🔬', verify: '🧪', handoff: '📦', run_end: '⏹️', accepted: '✅', rejected: '↩️', cancelled: '🗑️', reopened: '📥',
   approval: '🛡️', approval_decision: '✍️', thread: '🧵', auto_dispatch_skip: '⏭️', error: '⚠️',
 };
 
@@ -129,6 +129,7 @@ export function describeEvent(kind, payload) {
     case 'running': return '引擎开始执行';
     case 'item': return p.type === 'agentMessage' ? `助手：${String(p.text || '').slice(0, 220)}` : p.type === 'commandExecution' ? `命令：${String(p.command || '').slice(0, 200)}` : `条目 ${p.type || ''} ${p.status || ''}`;
     case 'turn': return `一轮结束 · 状态 ${p.status || '?'}`;
+    case 'updated': return `任务已编辑：${(p.fields || []).map((f) => ({title:'标题',spec_md:'简报',acceptance:'验收标准',verify_cmd:'验证命令',role_id:'角色'}[f] || f)).join('、')}`;
     case 'self_fix': return `验证未通过，自动自修第 ${p.round ?? 1}/${p.max ?? 3} 轮（exit ${p.exit ?? '?'}）`;
     case 'verify_start': return `开始验证：${p.cmd || '（无命令）'}`;
     case 'verify': return p.ok ? `验证通过（exit 0）` : `验证失败（exit ${p.exit}）：${String(p.output || '').slice(0, 200)}`;

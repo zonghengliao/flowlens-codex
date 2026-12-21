@@ -84,6 +84,9 @@ function invokeMap(cmd, p = {}) {
     case 'review_task': return cli(['review', '--id', s(p.task_id), ...(p.pass ? ['--pass'] : []), ...opt('--note', p.note)]);
     case 'cancel_task': return cli(['cancel', '--id', s(p.task_id)]);
     case 'reopen_task': return cli(['reopen', '--id', s(p.task_id)]);
+    case 'update_task': return cli(['task-update', '--id', s(p.id), ...opt('--title', p.title), ...opt('--spec', p.spec_md), ...opt('--verify', p.verify_cmd), ...opt('--acceptance', (p.acceptance || []).join('|')), ...opt('--role', p.role_id)]);
+    case 'delete_task': return cli(['task-delete', '--id', s(p.task_id)]);
+    case 'backup_db': return cli(['backup-db']);
     case 'approve_approval': return cli(['approve', '--approval', s(p.approval_id), '--decision', s(p.decision || 'accept')]);
     case 'list_approvals': return cli(['approvals', ...(p.pending_only ? ['--pending'] : [])]);
     case 'list_memories': return cli(['memories', ...opt('--project', p.project_id)]);
@@ -441,6 +444,55 @@ try {
     if (inCancel2) throw new Error('移回待办后仍在已取消列');
     await shot('03-board-reopened');
     report.push('已取消任务移回待办 ✓');
+    // 看板搜索框：按简报关键字筛卡，标题/简报里命中的才留
+    const searchEl = page.locator('#boardSearch');
+    if (!(await searchEl.count())) throw new Error('看板缺少搜索框');
+    await searchEl.fill('权限模型');
+    await page.waitForTimeout(600);
+    const hit = page.locator('.tcard');
+    if ((await hit.count()) !== 1 || !/评审登录态与权限模型/.test(await hit.first().innerText())) {
+      throw new Error('看板搜索筛选结果不对，命中 ' + (await hit.count()) + ' 张');
+    }
+    await shot('03-board-search');
+    await searchEl.fill('');
+    await page.waitForTimeout(500);
+    report.push('看板搜索 ✓');
+    // 编辑任务：抽屉里点编辑 → 改标题 → 保存后库里与卡片上都生效
+    await page.locator('.col-todo .tcard').filter({ hasText: after.task.title }).first().click();
+    await page.waitForTimeout(700);
+    const editBtn = page.locator('.drawer [data-act="edit-task"]');
+    if (!(await editBtn.count())) throw new Error('抽屉里没有编辑按钮');
+    await editBtn.first().click();
+    await page.waitForSelector('form[data-form="task"] input[name="title"]', { timeout: 3000 });
+    const newTitle = after.task.title + '（已编辑）';
+    await page.locator('form[data-form="task"] input[name="title"]').fill(newTitle);
+    await page.locator('form[data-form="task"] textarea[name="acceptance"]').fill('改过的验收一\n改过的验收二');
+    await shot('03-edit-task-modal');
+    await page.locator('form[data-form="task"] button[type="submit"]').click();
+    await page.waitForTimeout(900);
+    const edited = cli(['task', '--id', cancelId]);
+    if (edited.task?.title !== newTitle) throw new Error(`编辑任务没生效，标题还是 ${edited.task?.title}`);
+    if ((edited.task?.acceptance || []).length !== 2) throw new Error('编辑验收标准没生效');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    await gotoPage('board');
+    await waitText('任务看板');
+    await page.waitForTimeout(500);
+    if (!(await page.locator('.tcard').filter({ hasText: '（已编辑）' }).count())) throw new Error('编辑后的标题没出现在看板上');
+    await shot('03-board-edited');
+    report.push('编辑任务 ✓');
+    // 删除任务：抽屉里点删除 → 确认 → 看板消失
+    await page.locator('.tcard').filter({ hasText: newTitle }).first().click();
+    await page.waitForTimeout(700);
+    const delBtn = page.locator('.drawer [data-act="delete-task"]');
+    if (!(await delBtn.count())) throw new Error('抽屉里没有删除按钮');
+    await delBtn.first().click();
+    await page.waitForSelector('[data-act="confirm-yes"]', { timeout: 3000 });
+    await page.locator('[data-act="confirm-yes"]').click();
+    await page.waitForTimeout(900);
+    if (await page.locator('.tcard').filter({ hasText: newTitle }).count()) throw new Error('删除后卡片还在看板上');
+    await shot('03-board-deleted');
+    report.push('删除任务 ✓');
     // 「重新派发」后端预检放行（cancelled 可派发）由 Rust 侧和 CLI 探针单独验证，这里只点按钮不真的起 codex
   }
   // 关抽屉（点遮罩或 Esc）

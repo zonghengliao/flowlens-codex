@@ -107,6 +107,30 @@ fn main() {
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(300),
         )),
+        "task-update" => {
+            let mut p = json!({"id": arg(&args, "--id").unwrap_or_default()});
+            if let Some(v) = arg(&args, "--title") {
+                p["title"] = json!(v);
+            }
+            if let Some(v) = arg(&args, "--spec") {
+                p["spec_md"] = json!(v);
+            }
+            if let Some(v) = arg(&args, "--verify") {
+                p["verify_cmd"] = json!(v);
+            }
+            if let Some(v) = arg(&args, "--acceptance") {
+                p["acceptance"] = json!(v.split('|').collect::<Vec<_>>());
+            }
+            if let Some(v) = arg(&args, "--role") {
+                p["role_id"] = json!(v);
+            }
+            eng.update_task(&p).map_err(|e| format!("错误: {e}"))
+        }
+        "task-delete" => eng
+            .delete_task(&arg(&args, "--id").unwrap_or_default())
+            .map(|_| json!({"ok": true}))
+            .map_err(|e| format!("错误: {e}")),
+        "backup-db" => eng.backup_db().map_err(|e| format!("错误: {e}")),
         "reopen" => eng
             .reopen_task(&arg(&args, "--id").unwrap_or_default())
             .map(|_| json!({"ok": true}))

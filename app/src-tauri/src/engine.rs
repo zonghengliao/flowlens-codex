@@ -691,6 +691,180 @@ impl Engine {
         Ok(json!({"id": id}))
     }
 
+    /// 编辑任务（标题/简报/验收/验证命令/角色）；运行中的任务先中断才能改
+    pub fn update_task(&self, p: &Value) -> Result<Value, String> {
+        let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() {
+            return Err("缺少任务 id".into());
+        }
+        let c = self.db.lock().unwrap();
+        let cur: Option<(String, String)> = c
+            .query_row(
+                "SELECT status,title FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let (status, old_title) = cur.ok_or_else(|| "任务不存在".to_string())?;
+        if status == "running" {
+            return Err("运行中的任务不能编辑，先中断运行".into());
+        }
+        let title = match p.get("title").and_then(|v| v.as_str()) {
+            Some(t) => {
+                let t = t.trim();
+                if t.is_empty() {
+                    return Err("任务标题不能为空".into());
+                }
+                t.to_string()
+            }
+            None => old_title,
+        };
+        let cur_row: (String, String, Option<String>, String) = c
+            .query_row(
+                "SELECT spec_md,acceptance_json,verify_cmd,role_id FROM tasks WHERE id=?",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let spec = p
+            .get("spec_md")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .unwrap_or(cur_row.0);
+        let acceptance = match p.get("acceptance") {
+            Some(Value::Array(_)) => p["acceptance"].to_string(),
+            Some(Value::String(t)) => Value::Array(
+                t.lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .map(|l| json!(l))
+                    .collect(),
+            )
+            .to_string(),
+            _ => cur_row.1,
+        };
+        let verify: Option<String> = match p.get("verify_cmd") {
+            Some(v) => v
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            None => cur_row.2,
+        };
+        let role = p
+            .get("role_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string())
+            .unwrap_or(cur_row.3);
+        let mut fields: Vec<&str> = Vec::new();
+        if p.get("title").is_some() {
+            fields.push("title");
+        }
+        if p.get("spec_md").is_some() {
+            fields.push("spec_md");
+        }
+        if p.get("acceptance").is_some() {
+            fields.push("acceptance");
+        }
+        if p.get("verify_cmd").is_some() {
+            fields.push("verify_cmd");
+        }
+        if p.get("role_id").is_some() {
+            fields.push("role_id");
+        }
+        if fields.is_empty() {
+            return Err("没有要修改的字段".into());
+        }
+        c.execute(
+            "UPDATE tasks SET title=?,spec_md=?,acceptance_json=?,verify_cmd=?,role_id=?,updated_at=? WHERE id=?",
+            params![title, spec, acceptance, verify, role, now(), id],
+        )
+        .map_err(|e| format!("保存失败: {e}"))?;
+        db::event(
+            &c,
+            Some(id),
+            None,
+            "updated",
+            "human",
+            json!({"fields": fields}),
+        );
+        db::audit(&c, "human", "task_update", id, json!({"fields": fields}));
+        Ok(json!({"ok": true, "fields": fields}))
+    }
+
+    /// 软删除任务（连带被删的子任务）；运行中不能删
+    pub fn delete_task(&self, task_id: &str) -> Result<(), String> {
+        let c = self.db.lock().unwrap();
+        let status: Option<String> = c
+            .query_row(
+                "SELECT status FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let status = status.ok_or_else(|| "任务不存在".to_string())?;
+        if status == "running" {
+            return Err("运行中的任务不能删除，先中断运行".into());
+        }
+        let t = now();
+        c.execute(
+            "WITH RECURSIVE sub(id) AS (
+                SELECT id FROM tasks WHERE id=?1 AND deleted_at IS NULL
+                UNION ALL
+                SELECT ch.id FROM tasks ch JOIN sub ON ch.parent_id=sub.id
+                 WHERE ch.deleted_at IS NULL
+             )
+             UPDATE tasks SET deleted_at=?2, updated_at=?2
+              WHERE id IN (SELECT id FROM sub) AND status<>'running'",
+            params![task_id, t],
+        )
+        .map_err(|e| e.to_string())?;
+        db::audit(&c, "human", "task_delete", task_id, json!({}));
+        Ok(())
+    }
+
+    /// 一键备份数据库（VACUUM INTO 得到一致快照），只保留最近 10 份
+    pub fn backup_db(&self) -> Result<Value, String> {
+        let dir = db::data_dir().join("backups");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("flowlens-codex-{}-{:03}.db", now(), ms));
+        let c = self.db.lock().unwrap();
+        c.execute("VACUUM INTO ?1", params![path.to_string_lossy()])
+            .map_err(|e| format!("备份失败: {e}"))?;
+        // 清理旧备份，只留最近 10 份
+        let mut olds: Vec<_> = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("flowlens-codex-") && n.ends_with(".db"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        olds.sort();
+        while olds.len() > 10 {
+            let p = olds.remove(0);
+            let _ = std::fs::remove_file(p);
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        db::audit(
+            &c,
+            "human",
+            "backup_db",
+            "",
+            json!({"path": path.to_string_lossy()}),
+        );
+        Ok(json!({"path": path.to_string_lossy(), "size": size, "kept": olds.len() + 1}))
+    }
+
     /// 运行已结束，但审批还挂在 pending 的标为 expired：否则待审批列表里会留下永远点不动的僵尸审批。
     fn expire_pending_approvals(c: &Connection, run_id: &str) {
         let _ = c.execute(

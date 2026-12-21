@@ -98,6 +98,22 @@ fn review_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn update_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.update_task(&payload)
+}
+
+#[tauri::command]
+fn delete_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.delete_task(&s(&payload, "task_id"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn backup_db(state: State<Engine>) -> Result<Value, String> {
+    state.backup_db()
+}
+
+#[tauri::command]
 fn reopen_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.reopen_task(&s(&payload, "task_id"))?;
     Ok(json!({"ok": true}))
@@ -301,6 +317,9 @@ pub fn run() {
             review_task,
             cancel_task,
             reopen_task,
+            update_task,
+            delete_task,
+            backup_db,
             list_approvals,
             list_memories,
             add_memory,
@@ -725,6 +744,88 @@ mod tests {
         assert!(eng
             .import_memories_md(&serde_json::json!({"path": dir.join("nope.md").to_string_lossy()}))
             .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_can_be_edited_deleted_and_db_backed_up() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let pj = eng
+            .create_project(&serde_json::json!({"name": "p", "repo_path": repo.to_string_lossy()}))
+            .unwrap();
+        let pid = pj["id"].as_str().unwrap().to_string();
+        let t = eng
+            .create_task(
+                &serde_json::json!({"project_id": pid, "title": "旧标题", "spec_md": "旧简报"}),
+            )
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        let ch = eng
+            .create_task(
+                &serde_json::json!({"project_id": pid, "title": "子任务", "parent_id": tid}),
+            )
+            .unwrap();
+        let cid = ch["id"].as_str().unwrap().to_string();
+        // 编辑标题/简报/验收/验证命令
+        let r = eng
+            .update_task(&serde_json::json!({"id": tid, "title": "新标题", "spec_md": "新简报", "acceptance": "a\nb", "verify_cmd": "true"}))
+            .unwrap();
+        assert!(r["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("title")));
+        let det = eng.task_detail(&tid).unwrap();
+        assert_eq!(det["task"]["title"], "新标题");
+        assert_eq!(det["task"]["verify_cmd"], "true");
+        assert_eq!(det["task"]["acceptance"].as_array().unwrap().len(), 2);
+        // 空标题被拒
+        assert!(eng
+            .update_task(&serde_json::json!({"id": tid, "title": "  "}))
+            .is_err());
+        // 运行中不可编辑/删除
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='running' WHERE id=?",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+        }
+        assert!(eng
+            .update_task(&serde_json::json!({"id": tid, "title": "x"}))
+            .is_err());
+        assert!(eng.delete_task(&tid).is_err());
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='todo' WHERE id=?",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+        }
+        // 软删父任务连带子任务；看板列表不再出现
+        eng.delete_task(&tid).unwrap();
+        let list = eng.tasks(&pid);
+        let ids: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!ids.contains(&tid) && !ids.contains(&cid));
+        // 备份生成文件
+        let b = eng.backup_db().unwrap();
+        let bp = std::path::PathBuf::from(b["path"].as_str().unwrap());
+        assert!(bp.exists() && bp.metadata().unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

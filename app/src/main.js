@@ -547,7 +547,7 @@ function taskCard(t) {
   const st = STATUS[t.status] || STATUS.todo;
   const childInfo = t.child_total > 0 ? `<span class="chip">子 ${t.child_done}/${t.child_total}</span>` : '';
   const tokens = t.last_tokens > 0 ? `<span title="最近一次运行 tokens">${fmtNum(t.last_tokens)} tok</span>` : '';
-  return `<div class="tcard ${st.col}" data-act="open-task" data-id="${esc(t.id)}">
+  return `<div class="tcard ${st.col}" data-act="open-task" data-id="${esc(t.id)}" data-role="${esc(t.role_id || '')}" data-q="${esc(((t.title || '') + ' ' + (t.spec_md || '')).toLowerCase())}">
     ${parent ? `<div class="parent">↳ ${esc(parent.title)}</div>` : ''}
     <div class="tt">${esc(t.title)}</div>
     <div class="tmeta">
@@ -571,19 +571,33 @@ function renderBoard() {
     return `<div class="page"><div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">还没有任务，建第一张卡开始跑</div></div><div class="head-actions"><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
     <div class="glass empty" style="padding:70px 20px"><div style="font-size:34px;margin-bottom:10px">🗂</div>看板是空的。点右上角「新建任务」。</div></div>`;
   }
-  const sorted = sortTasksByTree(S.tasks);
+  const q = (S.boardQ || '').trim().toLowerCase();
+  const rq = S.boardRole || '';
+  const shown = S.tasks.filter((t) => {
+    if (rq && t.role_id !== rq) return false;
+    if (q && !((t.title || '') + ' ' + (t.spec_md || '')).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const sorted = sortTasksByTree(shown);
   const cols = groupBoard(sorted);
   const defs = [
     ['todo', '待办 / 就绪'], ['running', '运行中'], ['review', '待验收'], ['done', '已完成'], ['blocked', '阻塞'], ['cancelled', '已取消'],
   ];
+  const roleChips = [`<button class="chipbtn ${!rq ? 'on' : ''}" data-act="board-role" data-role="">全部角色</button>`]
+    .concat((S.roles || []).map((r) => `<button class="chipbtn ${rq === r.id ? 'on' : ''}" data-act="board-role" data-role="${esc(r.id)}">${ROLE_ICON[r.id] || '🤖'} ${esc(r.name)}</button>`)).join('');
   const html = defs.map(([k, label]) => {
     const items = cols[k] || [];
     return `<div class="col col-${k}"><div class="col-head"><span class="cdot"></span>${label}<span class="n">${items.length}</span></div>
       <div class="col-body">${items.map(taskCard).join('') || '<div class="col-empty">— 空 —</div>'}</div></div>`;
   }).join('');
+  const sub = (q || rq) ? `筛出 ${shown.length} / ${S.tasks.length} 个任务` : `${S.tasks.length} 个任务`;
   return `<div class="page" style="max-width:none">
-    <div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">${S.tasks.length} 个任务 · 点击卡片打开详情与交接包</div></div>
+    <div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">${sub} · 点击卡片打开详情与交接包</div></div>
     <div class="head-actions"><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
+    <div class="board-bar">
+      <input id="boardSearch" class="inp board-search" placeholder="搜索任务标题 / 简报…" value="${esc(S.boardQ || '')}" />
+      <div class="role-chips">${roleChips}</div>
+    </div>
     <div class="board">${html}</div></div>`;
 }
 
@@ -798,7 +812,10 @@ function renderDrawer() {
   if (st === 'cancelled') acts += `<button class="btn primary sm" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button><button class="btn ghost sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
   if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
+  if (st !== 'running') acts += `<button class="btn ghost sm" data-act="edit-task" data-id="${esc(t.id)}">${IC.edit || ''} 编辑</button>`;
+  acts += `<button class="btn ghost sm" data-act="clone-task" data-id="${esc(t.id)}">复制</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
+  if (st !== 'running') acts += `<button class="btn ghost sm danger-text" data-act="delete-task" data-id="${esc(t.id)}">删除</button>`;
 
   setHtml(headEl, `<div class="drawer-top"><h2>${esc(t.title)}</h2><button class="xbtn" data-act="close-drawer">${IC.x}</button></div>
       <div class="drawer-id">${statusPill(st)}<span>${esc(t.id)}</span><span>·</span><span>${ROLE_ICON[t.role_id] || '🤖'} ${esc(t.role_name || '')}</span><span>·</span><span>沙箱 ${esc(t.sandbox || '')}</span></div>
@@ -913,23 +930,30 @@ function openProjectModal(p = null) {
   </form>`);
 }
 
-function openTaskModal(parentId = '') {
-  const roleOpts = (S.roles || []).map((r) => `<option value="${esc(r.id)}" ${r.id === 'role-dev' ? 'selected' : ''}>${ROLE_ICON[r.id] || '🤖'} ${esc(r.name)}</option>`).join('');
-  const parentOpts = `<option value="">（无，顶层任务）</option>` + sortTasksByTree(S.tasks).filter((t) => t.status !== 'done' && t.status !== 'cancelled').map((t) => `<option value="${esc(t.id)}" ${t.id === parentId ? 'selected' : ''}>${esc(t.title)}</option>`).join('');
-  openModal(`<form class="modal" data-form="task">
-    <h3>新建任务</h3><div class="msub">写清简报与验收标准；派发时自动生成上下文包并开独立 worktree。</div>
-    <div class="field"><label>标题</label><input class="inp" name="title" placeholder="动宾结构，例如：修复登录页刷新丢状态" required /></div>
+function openTaskModal(parentId = '', opts = {}) {
+  const edit = opts.edit || null;
+  const src = edit || opts.prefill || {};
+  const selRole = src.role_id || 'role-dev';
+  const roleOpts = (S.roles || []).map((r) => `<option value="${esc(r.id)}" ${r.id === selRole ? 'selected' : ''}>${ROLE_ICON[r.id] || '🤖'} ${esc(r.name)}</option>`).join('');
+  const curParent = parentId || src.parent_id || '';
+  const parentOpts = `<option value="">（无，顶层任务）</option>` + sortTasksByTree(S.tasks).filter((t) => t.status !== 'done' && t.status !== 'cancelled' && (!edit || t.id !== edit.id)).map((t) => `<option value="${esc(t.id)}" ${t.id === curParent ? 'selected' : ''}>${esc(t.title)}</option>`).join('');
+  const acc = (src.acceptance || []).join('\n');
+  const titleVal = edit ? src.title : (opts.prefill ? `${src.title || ''}（副本）` : '');
+  const stVal = src.status === 'ready' ? 'ready' : 'todo';
+  openModal(`<form class="modal" data-form="task"${edit ? ` data-id="${esc(edit.id)}"` : ''}>
+    <h3>${edit ? '编辑任务' : (opts.prefill ? '复制为新任务' : '新建任务')}</h3><div class="msub">${edit ? '改标题、简报、验收或验证命令；运行中的任务要先中断。' : '写清简报与验收标准；派发时自动生成上下文包并开独立 worktree。'}</div>
+    <div class="field"><label>标题</label><input class="inp" name="title" value="${esc(titleVal)}" placeholder="动宾结构，例如：修复登录页刷新丢状态" required /></div>
     <div class="form-row">
-      <div class="field"><label>父任务 <span class="hint">可选</span></label><select class="inp" name="parent_id">${parentOpts}</select></div>
+      ${edit ? '' : `<div class="field"><label>父任务 <span class="hint">可选</span></label><select class="inp" name="parent_id">${parentOpts}</select></div>`}
       <div class="field"><label>角色</label><select class="inp" name="role_id">${roleOpts}</select></div>
     </div>
-    <div class="field"><label>任务简报</label><textarea class="inp" name="spec_md" rows="4" placeholder="背景、要改什么、约束…"></textarea></div>
-    <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3" placeholder="构建通过&#10;单测全绿&#10;页面可打开"></textarea></div>
+    <div class="field"><label>任务简报</label><textarea class="inp" name="spec_md" rows="4" placeholder="背景、要改什么、约束…">${esc(src.spec_md || '')}</textarea></div>
+    <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3" placeholder="构建通过&#10;单测全绿&#10;页面可打开">${esc(acc)}</textarea></div>
     <div class="form-row">
-      <div class="field"><label>验证命令 <span class="hint">可选，覆盖项目默认</span></label><input class="inp mono" name="verify_cmd" placeholder="如 cargo test --lib" /></div>
-      <div class="field"><label>初始状态</label><select class="inp" name="status"><option value="todo">待办</option><option value="ready">就绪</option></select></div>
+      <div class="field"><label>验证命令 <span class="hint">可选，覆盖项目默认</span></label><input class="inp mono" name="verify_cmd" value="${esc(src.verify_cmd || '')}" placeholder="如 cargo test --lib" /></div>
+      ${edit ? '' : `<div class="field"><label>初始状态</label><select class="inp" name="status"><option value="todo" ${stVal === 'todo' ? 'selected' : ''}>待办</option><option value="ready" ${stVal === 'ready' ? 'selected' : ''}>就绪</option></select></div>`}
     </div>
-    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">创建任务</button></div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">${edit ? '保存修改' : '创建任务'}</button></div>
   </form>`);
 }
 
@@ -986,9 +1010,16 @@ async function submitForm(form) {
     }
   } else if (f === 'task') {
     const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
-    await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), status: g('status') });
-    closeModal(); toast('任务已创建', 'ok');
-    await tick();
+    if (form.dataset.id) {
+      await inv('update_task', { id: form.dataset.id, title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd') });
+      closeModal(); toast('任务已更新', 'ok');
+      S.detail = await inv('task_detail', { task_id: form.dataset.id }).catch(() => S.detail);
+      await tick();
+    } else {
+      await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), status: g('status') });
+      closeModal(); toast('任务已创建', 'ok');
+      await tick();
+    }
   } else if (f === 'memory') {
     await inv('add_memory', { scope: 'project', scope_id: S.projectId, kind: g('kind'), title: g('title'), content: g('content'), status: 'candidate', source_run_id: '' });
     closeModal(); toast('已存入候选记忆', 'ok');
@@ -1106,6 +1137,35 @@ async function act(name, el, ev) {
       break;
     }
     case 'new-task': openTaskModal(); break;
+    case 'edit-task': {
+      const t = S.detail && S.detail.task && S.detail.task.id === id ? S.detail.task : (S.tasks || []).find((x) => x.id === id);
+      if (t) openTaskModal('', { edit: t });
+      break;
+    }
+    case 'clone-task': {
+      const t = S.detail && S.detail.task && S.detail.task.id === id ? S.detail.task : (S.tasks || []).find((x) => x.id === id);
+      if (t) openTaskModal('', { prefill: { title: t.title, spec_md: t.spec_md, acceptance: t.acceptance || [], verify_cmd: t.verify_cmd || '', role_id: t.role_id, parent_id: t.parent_id || '' } });
+      break;
+    }
+    case 'delete-task': {
+      if (!(await askConfirm('删除这个任务？它和子任务会从看板消失（数据库里只做标记，不物理删除）。', { title: '删除任务', okLabel: '删除' }))) break;
+      try {
+        await inv('delete_task', { task_id: id });
+        S.drawerId = null; S.detail = null; renderDrawer();
+        toast('任务已删除', 'ok'); await tick();
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'board-role': S.boardRole = el.dataset.role || ''; renderMain(); break;
+    case 'backup-db': {
+      try {
+        const r = await inv('backup_db');
+        toast(`已备份 ${fmtBytes(r.size)} → ${r.path}`, 'ok');
+        S.settings = await inv('settings_info');
+        renderMain();
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
     case 'new-memory': openMemoryModal(); break;
     case 'import-memory-md': openImportMdModal(); break;
     case 'goto-memories': S.page = 'memories'; S.memFilter = 'active'; await tick(); break;
@@ -1432,6 +1492,7 @@ function renderSettings() {
         <div class="set-foot">
           <button type="button" class="btn sm" data-act="open-path" data-kind="config">${IC.folder} 配置目录</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="worktrees">${IC.folder} worktrees</button>
+          <button type="button" class="btn sm primary" data-act="backup-db">立即备份数据库</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="app">${IC.folder} 程序目录</button>
         </div>
       </div>
@@ -1481,6 +1542,13 @@ function bind() {
   });
   document.addEventListener('input', (e) => {
     if (e.target && e.target.id === 'chatInput') S.chat.draft = e.target.value;
+    if (e.target && e.target.id === 'boardSearch') {
+      const pos = e.target.selectionStart;
+      S.boardQ = e.target.value;
+      renderMain();
+      const el2 = document.getElementById('boardSearch');
+      if (el2) { el2.focus(); el2.setSelectionRange(pos, pos); }
+    }
   });
   document.addEventListener('keydown', (e) => {
     if (e.target && e.target.id === 'chatInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {

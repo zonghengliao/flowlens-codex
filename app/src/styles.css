@@ -812,3 +812,12 @@ details .prose { margin-top: 8px; background: var(--well); border-radius: 14px; 
 /* 对话里「已记住」提示条 */
 .mem-saved { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; padding: 6px 10px; border-radius: 10px; background: var(--well); box-shadow: var(--sh-in-sm); font-size: 12px; color: var(--ink-2); }
 .mem-saved .ms-t { flex: 1; min-width: 0; color: var(--ink); font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 看板筛选条 */
+.board-bar { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; flex-wrap: wrap; }
+.board-search { width: 260px; max-width: 100%; height: 32px; padding: 0 12px; font-size: 12.5px; }
+.role-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chipbtn { height: 28px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--fg-2); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.chipbtn:hover { color: var(--fg); }
+.chipbtn.on { background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); color: var(--fg); font-weight: 600; }
+.danger-text { color: #d9534f !important; }
