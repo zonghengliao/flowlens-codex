@@ -459,11 +459,13 @@ fn read_loop(inner: Arc<SessionInner>, stdout: std::process::ChildStdout) {
                     &inner.app,
                     json!({"type":"turn","run_id":inner.run_id,"task_id":inner.task_id,"turn":turn}),
                 );
-                if let Some(tx) = inner.signal_tx.lock().unwrap().take() {
+                // 不要 take：自修循环会在同一会话上再起一轮，通道要一直可用
+                if let Some(tx) = inner.signal_tx.lock().unwrap().as_ref() {
                     let _ = tx.send(Signal::TurnDone(snapshot));
                 }
             }
             "turn/started" => {
+                last_agent_text.clear();
                 if let Some(tid) = p
                     .get("turn")
                     .and_then(|t| t.get("id"))

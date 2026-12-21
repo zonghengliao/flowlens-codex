@@ -218,6 +218,7 @@ pub fn sh_capture(cmd: &str, cwd: &Path, timeout: Duration) -> (i32, String) {
     let mut c = match std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
+        .env("PATH", child_path(""))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(so_f))
@@ -1063,10 +1064,19 @@ impl Engine {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        drop(session_for_fail);
                         if tstatus == "completed" {
-                            eng.complete_turn(&task_id2, &run_id2, &final_text, &pre, &wt, &branch);
+                            eng.drive_to_done(
+                                &session_for_fail,
+                                &rx,
+                                &task_id2,
+                                &run_id2,
+                                final_text,
+                                &pre,
+                                &wt,
+                                &branch,
+                            );
                         } else if tstatus == "interrupted" {
+                            drop(session_for_fail);
                             eng.write_handoff(&task_id2, &run_id2, &final_text, &wt, Value::Null);
                             eng.finish_run(
                                 &task_id2,
@@ -1088,6 +1098,7 @@ impl Engine {
                                 },
                                 trim_text(&err.to_string(), 300)
                             );
+                            drop(session_for_fail);
                             eng.write_handoff(&task_id2, &run_id2, &final_text, &wt, Value::Null);
                             eng.finish_run(
                                 &task_id2,
@@ -1103,6 +1114,7 @@ impl Engine {
                         Ok(())
                     }
                     Ok(Signal::Broken(why)) => {
+                        drop(session_for_fail);
                         eng.write_handoff(&task_id2, &run_id2, "", &wt, Value::Null);
                         eng.finish_run(
                             &task_id2,
@@ -1118,6 +1130,7 @@ impl Engine {
                     }
                     Err(_) => {
                         let _ = session_for_fail.interrupt();
+                        drop(session_for_fail);
                         eng.write_handoff(&task_id2, &run_id2, "", &wt, Value::Null);
                         eng.finish_run(
                             &task_id2,
@@ -1352,15 +1365,143 @@ impl Engine {
         hid
     }
 
-    fn complete_turn(
+    /// 验证不通过时，把失败输出回灌给同一个 agent 会话让它自己修，最多 3 轮；都不行才算失败
+    #[allow(clippy::too_many_arguments)]
+    fn drive_to_done(
         &self,
+        session: &codex::CodexSession,
+        rx: &mpsc::Receiver<Signal>,
         task_id: &str,
         run_id: &str,
-        final_text: &str,
+        mut final_text: String,
         pre: &Value,
         wt: &Path,
         branch: &str,
     ) {
+        const MAX_FIX_ROUNDS: u32 = 3;
+        let mut verify = self.verify_once(task_id, run_id, pre, wt);
+        let mut rounds: u32 = 0;
+        while !verify["ok"].as_bool().unwrap_or(false) && rounds < MAX_FIX_ROUNDS {
+            rounds += 1;
+            let out = trim_text(verify["output"].as_str().unwrap_or("").trim(), 1500);
+            {
+                let c = self.db.lock().unwrap();
+                db::event(
+                    &c,
+                    Some(task_id),
+                    Some(run_id),
+                    "self_fix",
+                    "system",
+                    json!({"round": rounds, "max": MAX_FIX_ROUNDS, "exit": verify["exit"], "cmd": verify["cmd"]}),
+                );
+            }
+            emit(
+                &self.app,
+                json!({"type":"self_fix","task_id":task_id,"run_id":run_id,"round":rounds,"max":MAX_FIX_ROUNDS}),
+            );
+            let msg = format!(
+                "验证命令未通过，系统会自动重跑验证（第 {rounds}/{MAX_FIX_ROUNDS} 轮自修）。\n命令：{}\n退出码：{}\n输出：\n{}\n请在本工作区自己定位并修复问题，改完直接结束本轮；只解释原因不改代码视为失败。",
+                verify["cmd"].as_str().unwrap_or(""),
+                verify["exit"],
+                out
+            );
+            if let Err(e) = session.start_turn(&msg) {
+                self.complete_turn(
+                    task_id,
+                    run_id,
+                    &final_text,
+                    pre,
+                    wt,
+                    branch,
+                    verify,
+                    rounds,
+                );
+                let _ = e;
+                return;
+            }
+            match rx.recv_timeout(Duration::from_secs(2700)) {
+                Ok(Signal::TurnDone(snap)) => {
+                    let tstatus = snap
+                        .pointer("/turn/status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let err = snap.pointer("/turn/error").cloned().unwrap_or(Value::Null);
+                    if let Some(t) = snap.get("final_text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            final_text = t.to_string();
+                        }
+                    }
+                    if tstatus == "completed" {
+                        verify = self.verify_once(task_id, run_id, pre, wt);
+                        continue;
+                    }
+                    let reason = if tstatus == "interrupted" {
+                        "运行被人工中断".to_string()
+                    } else {
+                        format!(
+                            "自修轮次 turn {}: {}",
+                            if tstatus.is_empty() {
+                                "failed"
+                            } else {
+                                &tstatus
+                            },
+                            trim_text(&err.to_string(), 300)
+                        )
+                    };
+                    self.write_handoff(task_id, run_id, &final_text, wt, verify.clone());
+                    self.finish_run(
+                        task_id,
+                        run_id,
+                        None,
+                        if tstatus == "interrupted" {
+                            "interrupted"
+                        } else {
+                            "failed"
+                        },
+                        Some(&reason),
+                        pre,
+                        wt,
+                        false,
+                    );
+                    return;
+                }
+                Ok(Signal::Broken(why)) => {
+                    self.write_handoff(task_id, run_id, &final_text, wt, verify.clone());
+                    self.finish_run(task_id, run_id, None, "failed", Some(&why), pre, wt, false);
+                    return;
+                }
+                Err(_) => {
+                    let _ = session.interrupt();
+                    self.write_handoff(task_id, run_id, &final_text, wt, verify.clone());
+                    self.finish_run(
+                        task_id,
+                        run_id,
+                        None,
+                        "failed",
+                        Some("自修轮次运行超时（45 分钟）"),
+                        pre,
+                        wt,
+                        false,
+                    );
+                    return;
+                }
+            }
+        }
+        self.complete_turn(
+            task_id,
+            run_id,
+            &final_text,
+            pre,
+            wt,
+            branch,
+            verify,
+            rounds,
+        );
+    }
+
+    /// 跑一次验证命令并落 verify 事件，返回 {cmd,exit,ok,output}
+    fn verify_once(&self, task_id: &str, run_id: &str, pre: &Value, wt: &Path) -> Value {
         let verify_cmd = pre["task"]["verify_cmd"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1408,6 +1549,21 @@ impl Engine {
                 verify_result.clone(),
             );
         }
+        verify_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_turn(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        final_text: &str,
+        pre: &Value,
+        wt: &Path,
+        branch: &str,
+        verify_result: Value,
+        fix_rounds: u32,
+    ) {
         self.write_handoff(task_id, run_id, final_text, wt, verify_result.clone());
         // 把 worktree 里的改动提交到任务分支：不提交的话改动只是工作区里的未提交文件，
         // 验收合并分支会合个空，worktree 一清就全丢了。
@@ -1450,10 +1606,29 @@ impl Engine {
                 true,
             );
         } else {
+            let tail = trim_text(verify_result["output"].as_str().unwrap_or("").trim(), 300);
+            let tail: String = tail
+                .chars()
+                .rev()
+                .take(300)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
             let reason = format!(
-                "验证命令未通过（exit {}）：{}",
+                "验证命令未通过（exit {}）：{}{}{}",
                 verify_result["exit"],
-                trim_text(verify_result["cmd"].as_str().unwrap_or(""), 120)
+                trim_text(verify_result["cmd"].as_str().unwrap_or(""), 120),
+                if fix_rounds > 0 {
+                    format!("；已自动自修 {fix_rounds} 轮仍未通过")
+                } else {
+                    String::new()
+                },
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("；输出末尾：{tail}")
+                }
             );
             self.finish_run(
                 task_id,
