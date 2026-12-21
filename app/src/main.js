@@ -222,14 +222,19 @@ function renderMain() {
 function renderOnboard() {
   return `
   <div class="onboard page">
-    <div class="hero-line"><span class="bar"></span> FlowLens Codex</div>
-    <h1>给你的 Codex 装上<span class="grad">记忆与指挥部</span></h1>
-    <p>FlowLens Codex 是 Codex 之上的本地控制平面：项目、任务看板、角色分工、分层记忆、审批收件箱与交接包，全部落在你自己的机器上。</p>
-    <button class="btn primary" data-act="new-project">${IC.plus} 登记第一个项目</button>
+    <div class="ob-hero">
+      <div class="hero-line"><span class="bar"></span> FlowLens Codex · 本地控制平面</div>
+      <h1>给你的 Codex 装上<br/><span class="ob-grad">记忆与指挥部</span></h1>
+      <p>项目、任务看板、角色分工、分层记忆、审批收件箱与交接包，全部落在你自己的机器上。</p>
+      <div class="ob-cta">
+        <button class="btn primary lg" data-act="new-project">${IC.plus} 登记第一个项目</button>
+        <button class="btn ghost lg" data-act="nav" data-page="settings">${IC.settings} 先看看设置</button>
+      </div>
+    </div>
     <div class="feats">
-      <div class="feat"><b>🧠 记得住</b>分层记忆 + 每次尝试生成交接包，下一轮不用重复讲上下文。</div>
-      <div class="feat"><b>🗂 排得清</b>任务看板、父子依赖、独立 git worktree 与单并发调度。</div>
-      <div class="feat"><b>🛡 管得住</b>审批收件箱、验证门禁、成本归因与全链路审计。</div>
+      <div class="feat"><span class="fnum">01</span><b>记得住</b>分层记忆 + 每次尝试生成交接包，下一轮不用重复讲上下文。</div>
+      <div class="feat"><span class="fnum">02</span><b>排得清</b>任务看板、父子依赖、独立 git worktree 与单并发调度。</div>
+      <div class="feat"><span class="fnum">03</span><b>管得住</b>审批收件箱、验证门禁、成本归因与全链路审计。</div>
     </div>
   </div>`;
 }

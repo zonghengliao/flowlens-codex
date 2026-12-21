@@ -241,7 +241,9 @@ try {
     const brand = document.querySelector('.brand')?.getBoundingClientRect();
     const navR = nav?.getBoundingClientRect();
     const tr = document.getElementById('topRight')?.getBoundingClientRect();
-    out.titleOverlap = !!(brand && navR && tr && (brand.right > navR.left + 1 || navR.right > tr.left + 1));
+    const side = document.querySelector('.side')?.getBoundingClientRect();
+    out.navVcut = nav ? nav.scrollHeight - nav.clientHeight : -1;
+    out.titleOverlap = !!(brand && navR && tr && side && (brand.bottom > navR.top + 1 || navR.bottom > tr.top + 1 || brand.right > side.right + 1 || navR.right > side.right + 1));
     const glass = document.querySelector('.glass');
     out.shadow = glass ? getComputedStyle(glass).boxShadow !== 'none' : false;
     out.stats = document.querySelectorAll('.stats .stat').length;
@@ -252,11 +254,11 @@ try {
     out.pagination = nav ? nav.querySelectorAll('.nav-item').length : 0;
     return out;
   });
-  if (polish.navCut > 2 || polish.titleOverlap || !polish.shadow || polish.stats !== 4 || polish.wbars !== 7 || !polish.clock || !polish.themeBtn || polish.pagination !== 9) {
+  if (polish.navCut > 2 || polish.navVcut > 2 || polish.titleOverlap || !polish.shadow || polish.stats !== 4 || polish.wbars !== 7 || !polish.clock || !polish.themeBtn || polish.pagination !== 9) {
     failed = true;
     report.push('精修体检 × ' + JSON.stringify(polish));
   } else {
-    report.push(`精修体检 ✓（导航 9 项不裁切/不重叠 · 浮雕生效 · 环形段 ${polish.dseg} · 柱 ${polish.wbars} · 时钟在走）`);
+    report.push(`精修体检 ✓（侧边栏 9 项不裁切/不重叠 · 浮雕生效 · 环形段 ${polish.dseg} · 柱 ${polish.wbars} · 时钟在走）`);
   }
 
   // 闪烁回归：静置 7 秒（≥3 个 2.2s 刷新周期），#main 不应被整块重建

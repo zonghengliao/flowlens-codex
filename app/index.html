@@ -20,7 +20,7 @@
   <body>
     <div class="bg-glow" aria-hidden="true"><i></i><i></i><i></i></div>
     <div id="app">
-      <header class="titlebar" data-tauri-drag-region>
+      <aside class="side" data-tauri-drag-region>
         <div class="brand" data-tauri-drag-region>
           <span class="logo">
             <svg viewBox="0 0 44 44" aria-hidden="true">
@@ -33,16 +33,17 @@
           <span class="brand-sep"></span>
           <span class="brand-text dim">Codex</span>
         </div>
-        <nav class="nav-pill" id="nav" data-tauri-drag-region></nav>
-        <div class="top-right" id="topRight"></div>
-      </header>
+        <nav class="nav-list" id="nav"></nav>
+        <div class="side-tools top-right" id="topRight"></div>
+      </aside>
 
-      <div class="ctxbar">
-        <div class="proj-switch" id="projSwitch"></div>
-        <div class="side-foot" id="sideFoot"></div>
+      <div class="shell">
+        <div class="topbar" data-tauri-drag-region>
+          <div class="proj-switch" id="projSwitch"></div>
+          <div class="side-foot" id="sideFoot"></div>
+        </div>
+        <main id="main"></main>
       </div>
-
-      <main id="main"></main>
 
       <div id="drawerWrap"></div>
       <div id="modalWrap"></div>
