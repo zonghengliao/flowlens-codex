@@ -1,51 +1,42 @@
 <svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0B1224"/>
-      <stop offset="0.55" stop-color="#121A33"/>
-      <stop offset="1" stop-color="#1B2247"/>
+      <stop offset="0" stop-color="#E8905F"/>
+      <stop offset="0.5" stop-color="#DC7A50"/>
+      <stop offset="1" stop-color="#C9673F"/>
     </linearGradient>
-    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#22d3ee"/>
-      <stop offset="0.55" stop-color="#818cf8"/>
-      <stop offset="1" stop-color="#f472b6"/>
-    </linearGradient>
-    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#818cf8" stop-opacity="0.55"/>
-      <stop offset="0.6" stop-color="#22d3ee" stop-opacity="0.16"/>
-      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    <radialGradient id="lit" cx="0.42" cy="0.36" r="0.75">
+      <stop offset="0" stop-color="#FFC49B" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#FFC49B" stop-opacity="0"/>
     </radialGradient>
     <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.45"/>
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.35"/>
     </filter>
-    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="14" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    <filter id="soft" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#7A3A20" flood-opacity="0.30"/>
     </filter>
   </defs>
 
-  <!-- 圆角底板 -->
+  <!-- 暖橙圆角底板 -->
   <g filter="url(#sh)">
     <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
   </g>
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="none" stroke="#2C3558" stroke-width="6"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#lit)"/>
 
-  <!-- 背后柔光 -->
-  <circle cx="512" cy="512" r="360" fill="url(#halo)"/>
-
-  <!-- 镜片双环 -->
-  <circle cx="512" cy="512" r="252" fill="none" stroke="url(#ring)" stroke-width="44"/>
-  <circle cx="512" cy="512" r="154" fill="none" stroke="url(#ring)" stroke-width="20" opacity="0.55"/>
-
-  <!-- 高亮弧（右上四分之一） -->
-  <path d="M512 260 A252 252 0 0 1 764 512" fill="none" stroke="#67e8f9" stroke-width="44" stroke-linecap="round"/>
-
-  <!-- 中心光点 -->
-  <circle cx="512" cy="512" r="62" fill="#e879f9" filter="url(#glow)"/>
-
-  <!-- 代码括号（右下角小徽标，点明 Codex） -->
-  <g fill="none" stroke="#E8ECF8" stroke-width="20" stroke-linecap="round" stroke-linejoin="round" opacity="0.92">
-    <path d="M760 742 l-46 40 46 40"/>
-    <path d="M822 742 l46 40 -46 40"/>
+  <!-- 白色星芒：长短相间的圆头射芒（Claude Code 那种暖橙 + 白星芒的气质） -->
+  <g fill="#FFF8F3" filter="url(#soft)">
+    <rect x="478" y="206" width="68" height="612" rx="34"/>
+    <rect x="478" y="206" width="68" height="612" rx="34" transform="rotate(30 512 512)"/>
+    <rect x="478" y="206" width="68" height="612" rx="34" transform="rotate(60 512 512)"/>
+    <rect x="478" y="206" width="68" height="612" rx="34" transform="rotate(90 512 512)"/>
+    <rect x="478" y="206" width="68" height="612" rx="34" transform="rotate(120 512 512)"/>
+    <rect x="478" y="206" width="68" height="612" rx="34" transform="rotate(150 512 512)"/>
+    <rect x="486" y="286" width="52" height="452" rx="26" opacity="0.92" transform="rotate(15 512 512)"/>
+    <rect x="486" y="286" width="52" height="452" rx="26" opacity="0.92" transform="rotate(45 512 512)"/>
+    <rect x="486" y="286" width="52" height="452" rx="26" opacity="0.92" transform="rotate(75 512 512)"/>
+    <rect x="486" y="286" width="52" height="452" rx="26" opacity="0.92" transform="rotate(105 512 512)"/>
+    <rect x="486" y="286" width="52" height="452" rx="26" opacity="0.92" transform="rotate(135 512 512)"/>
+    <rect x="486" y="286" width="52" height="452" rx="26" opacity="0.92" transform="rotate(165 512 512)"/>
   </g>
+  <circle cx="512" cy="512" r="96" fill="#FFF8F3"/>
 </svg>
