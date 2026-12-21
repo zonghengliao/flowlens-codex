@@ -162,6 +162,51 @@ fn audit_log(state: State<Engine>, payload: Value) -> Value {
     state.audit_log(payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(60))
 }
 
+#[tauri::command]
+fn settings_info(state: State<Engine>) -> Value {
+    state.settings_info()
+}
+
+#[tauri::command]
+fn update_settings(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.update_settings(&payload)
+}
+
+#[tauri::command]
+fn open_path(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.open_path(&s(&payload, "kind"))
+}
+
+#[tauri::command]
+fn list_conversations(state: State<Engine>, payload: Value) -> Value {
+    let p = s(&payload, "project_id");
+    state.conversations(if p.is_empty() { None } else { Some(p.as_str()) })
+}
+
+#[tauri::command]
+fn create_conversation(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.create_conversation(&payload)
+}
+
+#[tauri::command]
+fn delete_conversation(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.delete_conversation(&s(&payload, "id"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn chat_messages(state: State<Engine>, payload: Value) -> Value {
+    state.chat_messages(&s(&payload, "conversation_id"))
+}
+
+#[tauri::command]
+async fn send_chat(state: State<'_, Engine>, payload: Value) -> Result<Value, String> {
+    let eng = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || eng.send_chat(&payload))
+        .await
+        .map_err(|e| format!("对话任务异常: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -194,7 +239,15 @@ pub fn run() {
             list_runs,
             recent_activity,
             set_auto_dispatch,
-            audit_log
+            audit_log,
+            settings_info,
+            update_settings,
+            open_path,
+            list_conversations,
+            create_conversation,
+            delete_conversation,
+            chat_messages,
+            send_chat
         ])
         .run(tauri::generate_context!())
         .expect("error while running FlowLens Codex");

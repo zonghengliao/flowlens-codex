@@ -25,15 +25,17 @@
 
 ## 界面
 
-深空极光 + 玻璃拟态主题，七个页面：
+宣纸 · 墨线 · 朱砂（暖纸底、墨色字、朱红点缀，衬线标题），九个页面：
 
-- **指挥中心** — 四个统计卡、雷达扫描的运行面板（实时滚动输出、已运行时长、token 用量）、最近动态
+- **指挥中心** — 四个统计卡、当前运行面板（实时滚动输出、已运行时长、token 用量）、最近动态
+- **需求对话** — 左侧对话列表，右侧聊天；只读代码上下文，让模型把需求整理成**任务提案**（标题 / 说明 / 验收标准 / 角色 / 验证命令），点「创建任务」才写入看板（可直接进就绪）。对话记录存库，可删
 - **项目管理** — 项目卡片（仓库路径 / 构建与验证命令 / 项目规约 / 任务·审批·记忆统计），新建、编辑、切换、删除（软删，有任务在跑时拒绝）
-- **任务看板** — 五列按父子关系排序的任务树（todo / 就绪 / 运行中 / 待验收 / 已完成），运行中的卡顶有流光
+- **任务看板** — 五列按父子关系排序的任务树（todo / 就绪 / 运行中 / 待验收 / 已完成）
 - **审批收件箱** — 待处理审批一键处置
 - **记忆库** — 候选与生效中的记忆卡片，人工采纳后才生效
 - **角色团队** — 内建角色职责、沙箱与审批策略
 - **活动审计** — 事件与审计日志
+- **设置** — 数据目录（可改、支持 `~/`、留空恢复默认，改动重启生效）、当前落盘位置（数据库/配置/worktrees/日志/程序路径，可一键在访达打开）、codex 可执行文件与模型参数（保存即对下一次派发/对话生效）
 
 右侧任务抽屉：概览 / 运行 / 事件 / 交接包 / 审批五页签，交接包可一键「存为记忆候选」。
 
@@ -45,9 +47,9 @@
 │    main.js 界面与事件流 · fmt.js 纯函数 · styles.css 视觉          │
 │        │  invoke (Tauri 命令)  ▲ flc-event 事件推送               │
 │  后端  app/src-tauri/src/                                        │
-│    lib.rs     17 个 Tauri 命令 + 事件桥                           │
+│    lib.rs     31 个 Tauri 命令 + 事件桥                           │
 │    engine.rs  调度器 / Context Pack / 记忆 / 审批 / 验收 / 交接包  │
-│    db.rs      SQLite 13 张表（WAL，~/.flowlens-codex/…db）        │
+│    db.rs      SQLite 15 张表（WAL，默认数据目录见下）             │
 │    codex.rs   codex app-server 子进程 JSON-RPC v2 客户端          │
 └──────────────────────────────────┬───────────────────────────────┘
                                    │ stdio JSON-RPC
@@ -55,9 +57,9 @@
 ```
 
 - **运行模型**：一个 run 一个 `codex app-server` 进程；`thread/start` 注入角色指令与 Context Pack，`turn/start` 执行，流式事件落 `task_events` 并推给前端；审批请求挂起后由界面回传。
-- **数据目录**：`~/.flowlens-codex/`（可用 `FLC_DATA_DIR` 覆盖）—— `flowlens-codex.db`、`logs/`、`worktrees/`。
+- **数据目录**：默认 `~/Library/Application Support/FlowLens Codex/data`（Windows/Linux 走系统应用数据目录），不依赖 `~/.hermes`；可在「设置」页改（存到同级的 `config.json`，重启生效），`FLC_DATA_DIR` 仍可覆盖（优先级最高）——里面有 `flowlens-codex.db`、`logs/`、`worktrees/`。数据目录与 `.app` 都可整体搬到别处。
 - **并发**：`WIP_LIMIT = 1`（默认单项目同时只跑一个任务）。
-- **引擎参数可换模型**：`FLC_CODEX_ARGS`（例如 `-c model_provider=deepseek -c model=deepseek-flash`）；不设置则沿用 `~/.codex/config.toml` 的默认配置。**模型凭据只留在 `~/.codex/config.toml` / 环境变量，不写进本仓库。**
+- **模型参数与 codex 路径**：优先级 `FLC_CODEX_ARGS` > 设置页 `codex_args` > 内置默认（DeepSeek Flash：`-c model_provider=deepseek -c model=deepseek-flash`）；codex 可执行文件走 设置页 `codex_bin` > `FLC_CODEX_BIN` > PATH 里的 `codex`。**模型凭据只留在 `~/.codex/config.toml` / 环境变量，不写进本仓库。**
 
 ## 构建
 
@@ -107,9 +109,9 @@ cd app
 node e2e/uicheck.mjs --data /tmp/flc-ui/data --out /tmp/flc-ui/shots --seed --repo <一个 git 仓库路径>
 ```
 
-把 `dist/` 用本地 HTTP 伺服起来，注入 `window.__TAURI__` 替身，替身的每个 `invoke` 都在 Node 里起一次 `flc-cli`（同一个引擎、同一个 SQLite），所以界面数据 100% 来自真实后端；命令名、入参、返回结构对不上会当场报错。脚本会走完七个页面 + 任务抽屉四个页签 + 项目编辑弹窗 + 新建任务弹窗，逐张截图并做布局体检（横向溢出 / 零尺寸带字节点 / 文字溢出不省略）、收集控制台报错。
+把 `dist/` 用本地 HTTP 伺服起来，注入 `window.__TAURI__` 替身，替身的每个 `invoke` 都在 Node 里起一次 `flc-cli`（同一个引擎、同一个 SQLite），所以界面数据 100% 来自真实后端；命令名、入参、返回结构对不上会当场报错。脚本会走完九个页面 + 对话提案创建任务 + 任务抽屉四个页签 + 项目编辑弹窗 + 新建任务弹窗，逐张截图并做布局体检（横向溢出 / 零尺寸带字节点 / 文字溢出不省略）、收集控制台报错。
 
-最近一次结果（2026-12-21）：**8 个页面区全部通过，14 张截图，控制台 0 报错，布局异常 0**。
+最近一次结果（2026-12-21）：**9 个页面 + 对话创建任务全部通过，18 张截图，控制台 0 报错，布局异常 0**。
 
 ## 端到端冒烟（已实测跑通）
 

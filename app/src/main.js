@@ -31,16 +31,20 @@ const IC = {
   alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5L2.5 20h19L12 3.5z"/><path d="M12 10v4.5M12 17.5v.01"/></svg>',
   edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.4h6a1.5 1.5 0 0 0 1.5-1.4l1-12.5"/><path d="M10 11v6M14 11v6"/></svg>',
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-9.5L6 20v-3.5H4A1.5 1.5 0 0 1 2.5 15V7A1.5 1.5 0 0 1 4 5.5z"/><path d="M7.5 9.8h9M7.5 12.8h5.5"/></svg>',
+  settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.9 1.9M16.6 16.6l1.9 1.9M18.5 5.5l-1.9 1.9M7.4 16.6l-1.9 1.9"/></svg>',
 };
 
 const NAV = [
   { id: 'overview', label: '指挥中心', icon: IC.overview },
+  { id: 'chat', label: '需求对话', icon: IC.chat },
   { id: 'projects', label: '项目管理', icon: IC.folder },
   { id: 'board', label: '任务看板', icon: IC.board },
   { id: 'approvals', label: '审批收件箱', icon: IC.approvals, badge: 'approvals' },
   { id: 'memory', label: '记忆库', icon: IC.memory, badge: 'memories' },
   { id: 'roles', label: '角色团队', icon: IC.roles },
   { id: 'activity', label: '活动审计', icon: IC.activity },
+  { id: 'settings', label: '设置', icon: IC.settings, sep: true },
 ];
 
 const S = {
@@ -50,6 +54,8 @@ const S = {
   drawerId: null, drawerTab: 'overview', detail: null,
   activeDetail: null, live: { runId: null, text: '' },
   modal: null, loading: false, tickBusy: false,
+  chat: { convs: [], convId: null, msgs: [], busy: false, draft: '', created: {} },
+  settings: null, settingsDirty: true,
 };
 
 // ---------- 基础设施 ----------
@@ -150,7 +156,7 @@ function renderChrome() {
     let badge = '';
     if (n.badge === 'approvals' && b.pending_approvals > 0) badge = `<span class="nav-badge amber">${b.pending_approvals}</span>`;
     if (n.badge === 'memories' && b.pending_memories > 0) badge = `<span class="nav-badge">${b.pending_memories}</span>`;
-    return `<button class="nav-item ${S.page === n.id ? 'on' : ''}" data-act="nav" data-page="${n.id}">${n.icon}<span class="lbl">${n.label}</span>${badge}</button>`;
+    return `${n.sep ? '<div class="nav-sep"></div>' : ''}<button class="nav-item ${S.page === n.id ? 'on' : ''}" data-act="nav" data-page="${n.id}">${n.icon}<span class="lbl">${n.label}</span>${badge}</button>`;
   }).join(''));
 
   const run = b.active_run;
@@ -164,6 +170,11 @@ function renderChrome() {
 
 function renderMain() {
   const el = document.getElementById('main');
+  if (S.page === 'chat') {
+    renderChatPage();
+    return;
+  }
+  el.dataset.chatKey = '';
   let html = '';
   switch (S.page) {
     case 'overview': html = renderOverview(); break;
@@ -173,6 +184,11 @@ function renderMain() {
     case 'memory': html = renderMemory(); break;
     case 'roles': html = renderRoles(); break;
     case 'activity': html = renderActivity(); break;
+    case 'settings':
+      if (!S.settingsDirty && document.getElementById('settingsRoot')) return;
+      S.settingsDirty = false;
+      html = renderSettings();
+      break;
   }
   const sc = el.scrollTop;
   if (!setHtml(el, html)) return;
@@ -187,14 +203,10 @@ function renderMain() {
 
 // ---------- 总览 ----------
 
-function sparkSvg(color) {
-  return `<svg class="spark" viewBox="0 0 110 70"><path d="M0 55 C 15 50, 20 30, 35 36 S 55 58, 70 28 S 92 12, 110 6" fill="none" stroke="${color}" stroke-width="2.2" opacity="0.7"/><path d="M0 55 C 15 50, 20 30, 35 36 S 55 58, 70 28 S 92 12, 110 6 L110 70 L0 70Z" fill="${color}" opacity="0.08"/></svg>`;
-}
-
 function renderOnboard() {
   return `
   <div class="onboard page">
-    <div class="big-orb"></div>
+    <div class="hero-line"><span class="bar"></span> FlowLens Codex</div>
     <h1>给你的 Codex 装上<span class="grad">记忆与指挥部</span></h1>
     <p>FlowLens Codex 是 Codex 之上的本地控制平面：项目、任务看板、角色分工、分层记忆、审批收件箱与交接包，全部落在你自己的机器上。</p>
     <button class="btn primary" data-act="new-project">${IC.plus} 登记第一个项目</button>
@@ -216,10 +228,10 @@ function renderOverview() {
 
   const statsHtml = `
   <div class="stats">
-    <div class="glass stat c1">${sparkSvg('#22d3ee')}<div class="k">${IC.pulse} 运行中</div><div class="v">${counts.running || 0}<small>/ ${b.wip_limit ?? 1} WIP</small></div></div>
-    <div class="glass stat c2">${sparkSvg('#818cf8')}<div class="k">${IC.checkcircle} 待验收</div><div class="v">${counts.review || 0}<small>个任务</small></div></div>
-    <div class="glass stat c3">${sparkSvg('#a3e635')}<div class="k">${IC.check} 今日完成</div><div class="v">${b.done_today || 0}<small>个任务</small></div></div>
-    <div class="glass stat c4">${sparkSvg('#f472b6')}<div class="k">${IC.brain} 候选记忆</div><div class="v">${b.pending_memories || 0}<small>待审校</small></div></div>
+    <div class="glass stat c1"><div class="k">${IC.pulse} 运行中</div><div class="v">${counts.running || 0}<small>/ ${b.wip_limit ?? 1} WIP</small></div></div>
+    <div class="glass stat c2"><div class="k">${IC.checkcircle} 待验收</div><div class="v">${counts.review || 0}<small>个任务</small></div></div>
+    <div class="glass stat c3"><div class="k">${IC.check} 今日完成</div><div class="v">${b.done_today || 0}<small>个任务</small></div></div>
+    <div class="glass stat c4"><div class="k">${IC.brain} 候选记忆</div><div class="v">${b.pending_memories || 0}<small>待审校</small></div></div>
   </div>`;
 
   let runHtml = '';
@@ -257,14 +269,8 @@ function renderOverview() {
 
   const runCard = `
   <div class="glass run-card">
-    <div class="glow"></div>
-    <div class="card-head"><div class="card-title"><span class="dot" style="${ar ? '' : 'background:#64748b;box-shadow:none'}"></span>${ar ? '当前运行' : '运行面板'}</div>${ar ? `<button class="btn sm ghost" data-act="open-task" data-id="${esc(ar.task_id)}">查看详情 →</button>` : ''}</div>
+    <div class="card-head"><div class="card-title"><span class="dot" style="${ar ? '' : 'background:var(--line)'}"></span>${ar ? '当前运行' : '运行面板'}</div>${ar ? `<button class="btn sm ghost" data-act="open-task" data-id="${esc(ar.task_id)}">查看详情 →</button>` : ''}</div>
     <div class="radar-row">
-      <div class="radar ${ar ? '' : 'idle'}">
-        <div class="ring"></div><div class="ring r2"></div><div class="ring r3"></div>
-        <div class="sweep"></div>
-        <div class="core">${ar ? 'LIVE' : 'IDLE'}</div>
-      </div>
       ${runHtml}
     </div>
     ${ar ? `<div class="live-feed" id="liveFeed">${lastAgent ? esc(lastAgent.slice(-1400)) + '<span class="cursor"></span>' : '<span style="color:var(--muted)">等待引擎输出…</span>'}</div>
@@ -283,7 +289,7 @@ function renderOverview() {
     </div>`;
   }).join('') || '<div class="empty">还没有活动记录</div>';
 
-  const actCard = `<div class="glass"><div class="card-head" style="padding:16px 18px 6px"><div class="card-title"><span class="dot" style="background:var(--pink);box-shadow:0 0 10px var(--pink)"></span>最近动态</div></div><div class="act-list">${acts}</div></div>`;
+  const actCard = `<div class="glass"><div class="card-head" style="padding:16px 18px 6px"><div class="card-title"><span class="dot" style="background:var(--ink-2)"></span>最近动态</div></div><div class="act-list">${acts}</div></div>`;
 
   return `
   <div class="page">
@@ -349,11 +355,11 @@ function renderBoard() {
   const sorted = sortTasksByTree(S.tasks);
   const cols = groupBoard(sorted);
   const defs = [
-    ['todo', '待办 / 就绪', '#38bdf8'], ['running', '运行中', '#22d3ee'], ['review', '待验收', '#fbbf24'], ['done', '已完成', '#a3e635'], ['blocked', '阻塞', '#fb7185'],
+    ['todo', '待办 / 就绪', '#3A5F8A'], ['running', '运行中', '#B4472D'], ['review', '待验收', '#A9752A'], ['done', '已完成', '#3E6A57'], ['blocked', '阻塞', '#B23A3A'],
   ];
   const html = defs.map(([k, label, color]) => {
     const items = cols[k] || [];
-    return `<div class="col"><div class="col-head"><span class="cdot" style="background:${color};box-shadow:0 0 8px ${color}"></span>${label}<span class="n">${items.length}</span></div>
+    return `<div class="col"><div class="col-head"><span class="cdot" style="background:${color}"></span>${label}<span class="n">${items.length}</span></div>
       <div class="col-body">${items.map(taskCard).join('') || '<div class="col-empty">— 空 —</div>'}</div></div>`;
   }).join('');
   return `<div class="page" style="max-width:none">
@@ -589,7 +595,7 @@ function drawerHandoffs(d) {
 
 function drawerApprovals(d) {
   if (!d.approvals.length) return '<div class="empty">这个任务还没有审批记录</div>';
-  return d.approvals.map((a) => `<div class="appr" style="border-color:${a.status === 'pending' ? 'rgba(251,191,36,.4)' : 'var(--line)'};background:rgba(255,255,255,.02)">
+  return d.approvals.map((a) => `<div class="appr" style="border-color:${a.status === 'pending' ? '#A9752A55' : 'var(--line)'}">
     <div class="ah"><span class="chip ${a.status === 'pending' ? 'amber' : a.status === 'denied' ? 'red' : 'lime'}">${esc(approvalStatusLabel(a.status))}</span><span class="chip">${esc(a.kind)}</span><span class="chip mono">${esc(a.id)}</span><span style="margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)">${esc(clockTime(a.created_at))}</span></div>
     <pre>${esc(summarizeApproval(a.kind, a.request))}</pre>
     ${a.status === 'pending' ? `<div class="aa"><button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">允许一次</button><button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">拒绝</button></div>` : ''}
@@ -705,6 +711,18 @@ async function submitForm(form) {
     await inv('review_task', { task_id: g('task_id'), pass: false, note: g('note') });
     closeModal(); toast('已打回', 'ok');
     await tick();
+  } else if (f === 'chat') {
+    await sendChat();
+  } else if (f === 'settings') {
+    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args') };
+    try {
+      const r = await inv('update_settings', payload);
+      S.settings = await inv('settings_info');
+      S.settingsDirty = true;
+      renderMain();
+      if (r && r.restart_required) toast('已保存；数据目录将在重启应用后生效', 'ok');
+      else toast('设置已保存', 'ok');
+    } catch (e) { toast(String(e), 'err'); }
   }
 }
 
@@ -714,7 +732,53 @@ async function act(name, el, ev) {
   if (ev) ev.preventDefault();
   const id = el.dataset.id || '';
   switch (name) {
-    case 'nav': S.page = el.dataset.page; S.memFilter = S.memFilter || 'candidate'; await tick(); break;
+    case 'nav': {
+      const to = el.dataset.page;
+      const changed = S.page !== to;
+      S.page = to; S.memFilter = S.memFilter || 'candidate';
+      if (to === 'settings') {
+        if (changed) { S.settings = null; S.settingsDirty = true; }
+        try { S.settings = await inv('settings_info'); } catch (e) { toast(String(e), 'err'); }
+      }
+      await tick();
+      if (to === 'chat') { await openChatPage(); }
+      break;
+    }
+    case 'open-path': {
+      try { await inv('open_path', { kind: el.dataset.kind || 'data' }); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'chat-new': {
+      try {
+        const r = await inv('create_conversation', { project_id: S.projectId || '', title: '' });
+        S.chat.convId = r.id; S.chat.msgs = []; S.chat.draft = '';
+        await loadConvs(); S.chat.convId = r.id; S.chat.msgs = [];
+        renderChatPage(true);
+        const ta = document.getElementById('chatInput'); if (ta) ta.focus();
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'chat-select': {
+      if (S.chat.convId === id) break;
+      S.chat.convId = id; S.chat.draft = '';
+      try { await loadMsgs(); } catch (e) { toast(String(e), 'err'); }
+      renderChatPage(true);
+      break;
+    }
+    case 'chat-del': {
+      if (!confirm('删除这条对话？已创建的任务不受影响。')) break;
+      try {
+        await inv('delete_conversation', { id });
+        if (S.chat.convId === id) { S.chat.convId = null; S.chat.msgs = []; }
+        await loadConvs();
+        renderChatPage(true);
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'chat-create': {
+      await createFromProposal(id, Number(el.dataset.idx || 0));
+      break;
+    }
     case 'refresh': el.classList.add('spin'); await tick(); setTimeout(() => el.classList.remove('spin'), 800); break;
     case 'new-project': openProjectModal(); break;
     case 'edit-project': { const p = (S.projects || []).find((x) => x.id === id); if (p) openProjectModal(p); break; }
@@ -722,6 +786,7 @@ async function act(name, el, ev) {
       S.projectId = id;
       localStorage.setItem('flc.project', id);
       S.page = 'overview';
+      resetChatState();
       await tick();
       break;
     }
@@ -791,6 +856,268 @@ async function act(name, el, ev) {
   }
 }
 
+// ---------- 需求对话 ----------
+
+function resetChatState() {
+  S.chat = { convs: [], convId: null, msgs: [], busy: false, draft: '', created: {} };
+}
+
+async function loadConvs() {
+  S.chat.convs = (await inv('list_conversations', { project_id: S.projectId || '' })) || [];
+  if (S.chat.convId && !S.chat.convs.some((c) => c.id === S.chat.convId)) S.chat.convId = null;
+  if (!S.chat.convId && S.chat.convs.length) S.chat.convId = S.chat.convs[0].id;
+  await loadMsgs();
+}
+
+async function loadMsgs() {
+  if (!S.chat.convId) { S.chat.msgs = []; return; }
+  const r = await inv('chat_messages', { conversation_id: S.chat.convId });
+  S.chat.msgs = (r && r.messages) || [];
+}
+
+async function openChatPage() {
+  try { await loadConvs(); } catch (e) { toast(String(e), 'err'); }
+  renderChatPage(true);
+}
+
+function convListHtml() {
+  const list = S.chat.convs || [];
+  if (!list.length) return '<div class="conv-empty">还没有对话。<br>点上面「新对话」，说说你想做什么。</div>';
+  return list.map((c) => `<div class="conv ${c.id === S.chat.convId ? 'on' : ''}" data-act="chat-select" data-id="${esc(c.id)}">
+    <div class="ct"><span class="cn">${esc(c.title || '新对话')}</span><button class="cx" data-act="chat-del" data-id="${esc(c.id)}" title="删除对话">✕</button></div>
+    <div class="cp">${esc((c.preview || '').slice(0, 44) || '（空）')} · ${c.message_count || 0} 条</div>
+  </div>`).join('');
+}
+
+function chatHeadHtml() {
+  const conv = (S.chat.convs || []).find((c) => c.id === S.chat.convId);
+  const p = project();
+  if (!conv) return '<span class="ttl">需求对话</span><span class="sp"></span><span class="chip">对话只读，不改仓库</span>';
+  return `<span class="ttl">${esc(conv.title || '新对话')}</span><span class="chip">${esc(p?.name || '未选项目')}</span><span class="sp"></span><span class="chip">对话只读，不改仓库</span>`;
+}
+
+function proposalCreated(pr, convId) {
+  const key = `${convId || ''}::${pr.title}`;
+  if (S.chat.created[key]) return S.chat.created[key];
+  const t = (S.tasks || []).find((x) => x.title === pr.title && x.status !== 'cancelled');
+  return t ? t.id : '';
+}
+
+function proposalsHtml(msg) {
+  const tasks = msg.meta && Array.isArray(msg.meta.tasks) ? msg.meta.tasks : [];
+  if (!tasks.length) return '';
+  const cards = tasks.map((pr, i) => {
+    const created = proposalCreated(pr, S.chat.convId);
+    const roleName = (S.roles.find((r) => r.id === pr.role_id) || {}).name || pr.role_id || '开发';
+    const deps = (pr.depends_on || []).map((n) => `依赖提案 #${Number(n) + 1}`).join(' · ');
+    const acc = Array.isArray(pr.acceptance) ? pr.acceptance : [];
+    return `<div class="proposal ${created ? 'created' : ''}">
+      <div class="pt"><span class="idx">#${i + 1}</span><span>${esc(pr.title)}</span><span class="chip">${ROLE_ICON[pr.role_id] || '🤖'} ${esc(roleName)}</span>${deps ? `<span class="dep">${esc(deps)}</span>` : ''}</div>
+      ${pr.spec_md ? `<div class="ps">${esc(pr.spec_md)}</div>` : ''}
+      ${acc.length ? `<ul>${acc.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
+      ${pr.verify_cmd ? `<div class="pcmd">验证：${esc(pr.verify_cmd)}</div>` : ''}
+      <div class="pf">${created
+        ? `<span class="created-tag">${IC.check} 已创建到看板</span><button class="btn xs ghost" data-act="open-task" data-id="${esc(created)}">查看任务</button>`
+        : `<button class="btn sm primary" data-act="chat-create" data-id="${esc(msg.id)}" data-idx="${i}">${IC.plus} 创建任务</button><span class="dep">创建后进看板「就绪」，可手动派发</span>`}</div>
+    </div>`;
+  }).join('');
+  return `<div class="proposals"><div class="prop-head">任务提案 · ${tasks.length}</div>${cards}</div>`;
+}
+
+function chatMsgsHtml() {
+  const msgs = S.chat.msgs || [];
+  if (!msgs.length) return `<div class="chat-empty"><div class="ce-t">先用对话把需求聊清楚</div><div>说背景、要改什么、怎么算做完。<br>助手会整理成任务提案，你点「创建任务」才写入看板。</div></div>`;
+  const body = msgs.map((m) => {
+    const isErr = m.meta && m.meta.error;
+    return `<div class="msg ${esc(m.role)} ${isErr ? 'err' : ''}">
+      <div class="bubble">${esc(m.content)}</div>
+      ${m.role === 'assistant' ? proposalsHtml(m) : ''}
+      <div class="mm">${esc(clockTime(m.created_at))}</div>
+    </div>`;
+  }).join('');
+  const typing = S.chat.busy ? '<div class="typing">助手正在思考 <i></i><i></i><i></i></div>' : '';
+  return body + typing;
+}
+
+function chatShellHtml() {
+  return `<div class="page chat-wrap">
+    <aside class="conv-pane">
+      <div class="conv-head"><span>对话</span><button class="btn xs primary" data-act="chat-new">${IC.plus} 新对话</button></div>
+      <div class="conv-list" id="convList">${convListHtml()}</div>
+    </aside>
+    <section class="chat-pane">
+      <div class="chat-head" id="chatHead">${chatHeadHtml()}</div>
+      <div class="chat-msgs" id="chatMsgs">${chatMsgsHtml()}</div>
+      <form class="composer" data-form="chat">
+        <textarea id="chatInput" placeholder="说说你的需求：要做什么、限制是什么、怎样算完成。Enter 发送，Shift+Enter 换行。">${esc(S.chat.draft || '')}</textarea>
+        <div class="composer-row">
+          <span class="hint2">只读代码上下文，不会改仓库；任务提案经你确认后才创建。</span>
+          <button class="btn primary sm" type="submit" id="chatSendBtn" ${S.chat.busy ? 'disabled' : ''}>${IC.send} ${S.chat.busy ? '思考中…' : '发送'}</button>
+        </div>
+      </form>
+    </section>
+  </div>`;
+}
+
+function renderChatPage(force = false) {
+  const el = document.getElementById('main');
+  if (!el) return;
+  const key = S.chat.convId || '';
+  if (force || el.dataset.chatKey !== key || !document.getElementById('chatMsgs')) {
+    el.dataset.chatKey = key;
+    el.innerHTML = chatShellHtml();
+    const box = document.getElementById('chatMsgs');
+    if (box) box.scrollTop = box.scrollHeight;
+    return;
+  }
+  setHtml('convList', convListHtml());
+  setHtml('chatHead', chatHeadHtml());
+  const changed = setHtml('chatMsgs', chatMsgsHtml());
+  const btn = document.getElementById('chatSendBtn');
+  if (btn) {
+    btn.disabled = !!S.chat.busy;
+    btn.innerHTML = `${IC.send} ${S.chat.busy ? '思考中…' : '发送'}`;
+  }
+  const box = document.getElementById('chatMsgs');
+  if (box && changed) box.scrollTop = box.scrollHeight;
+}
+
+async function sendChat() {
+  const ta = document.getElementById('chatInput');
+  if (!ta || S.chat.busy) return;
+  const text = ta.value.trim();
+  if (!text) return;
+  if (!S.projectId) { toast('先在「项目管理」登记一个项目', 'err'); return; }
+  S.chat.busy = true;
+  S.chat.draft = '';
+  ta.value = '';
+  try {
+    if (!S.chat.convId) {
+      const r = await inv('create_conversation', { project_id: S.projectId, title: '' });
+      S.chat.convId = r.id;
+    }
+    S.chat.msgs = [...(S.chat.msgs || []), { id: '__tmp_u', role: 'user', content: text, meta: {}, created_at: Date.now() / 1000 }];
+    renderChatPage(true);
+    const r = await inv('send_chat', { conversation_id: S.chat.convId, text });
+    if (r && r.conversation_id) S.chat.convId = r.conversation_id;
+    S.chat.convs = (await inv('list_conversations', { project_id: S.projectId || '' })) || [];
+    await loadMsgs();
+  } catch (e) {
+    S.chat.msgs = [...(S.chat.msgs || []).filter((m) => m.id !== '__tmp_u'), { id: '__tmp_e', role: 'assistant', content: `发送失败：${e && e.message ? e.message : String(e)}`, meta: { error: true }, created_at: Date.now() / 1000 }];
+    toast(String(e && e.message ? e.message : e), 'err');
+  } finally {
+    S.chat.busy = false;
+    renderChatPage(true);
+    const ta2 = document.getElementById('chatInput');
+    if (ta2) ta2.focus();
+    await tick();
+  }
+}
+
+async function createFromProposal(msgId, idx) {
+  const msg = (S.chat.msgs || []).find((m) => m.id === msgId) || (S.chat.msgs || [])[idx];
+  const pr = msg && msg.meta && Array.isArray(msg.meta.tasks) ? msg.meta.tasks[idx] : null;
+  if (!pr) { toast('找不到这条任务提案', 'err'); return; }
+  if (!S.projectId) { toast('先在「项目管理」登记一个项目', 'err'); return; }
+  try {
+    let parent = '';
+    for (const n of (pr.depends_on || [])) {
+      const prev = msg.meta.tasks[Number(n)];
+      if (!prev) continue;
+      const pid = S.chat.created[`${S.chat.convId || ''}::${prev.title}`] || ((S.tasks || []).find((t) => t.title === prev.title) || {}).id;
+      if (pid) { parent = pid; break; }
+    }
+    const r = await inv('create_task', {
+      project_id: S.projectId, title: pr.title, parent_id: parent, role_id: pr.role_id || 'role-dev',
+      spec_md: pr.spec_md || '', acceptance: pr.acceptance || [], verify_cmd: pr.verify_cmd || '', status: 'ready',
+    });
+    const tid = (r && (r.id || (r.task && r.task.id))) || '';
+    if (tid) S.chat.created[`${S.chat.convId || ''}::${pr.title}`] = tid;
+    toast(`已创建任务：${pr.title}`, 'ok');
+    await tick();
+    renderChatPage();
+  } catch (e) { toast(String(e && e.message ? e.message : e), 'err'); }
+}
+
+// ---------- 设置 ----------
+
+function fmtBytes(n) {
+  const x = Number(n || 0);
+  if (x < 1024) return `${x} B`;
+  if (x < 1048576) return `${(x / 1024).toFixed(1)} KB`;
+  if (x < 1073741824) return `${(x / 1048576).toFixed(1)} MB`;
+  return `${(x / 1073741824).toFixed(2)} GB`;
+}
+
+function renderSettings() {
+  const st = S.settings;
+  if (!st) return '<div class="page"><div class="page-head"><div><h1 class="page-title">设<span class="grad">置</span></h1></div></div><div class="empty">读取设置中…</div></div>';
+  const srcLabel = { env: '环境变量 FLC_DATA_DIR（优先级最高，会覆盖界面设置）', config: '设置界面写入的 config.json', default: '默认位置（~/.flowlens-codex）' }[st.data_dir_source] || st.data_dir_source || '—';
+  const argsSrc = { env: '环境变量 FLC_CODEX_ARGS', setting: '设置界面保存的值', default: '内置默认' }[st.codex_args_source] || st.codex_args_source || '—';
+  const bins = [];
+  if (st.env_data_dir) bins.push(`<div class="banner warn">检测到环境变量 FLC_DATA_DIR = ${esc(st.env_data_dir)}，它比界面设置优先。要让这里的「数据目录」生效，请从启动环境里去掉它。</div>`);
+  if (st.auto_dispatch !== undefined && S.boot?.active_run && st.data_dir_setting && st.data_dir_setting !== st.data_dir) bins.push(`<div class="banner warn">当前进程仍在用旧目录 ${esc(st.data_dir)}；新目录已保存，重启应用后生效（原目录文件不会自动搬迁）。</div>`);
+  if (st.env_data_dir && st.data_dir_setting && st.data_dir_setting !== st.env_data_dir) bins.push(`<div class="banner warn">已保存的数据目录（${esc(st.data_dir_setting)}）被环境变量覆盖，当前实际目录是 ${esc(st.data_dir)}。</div>`);
+  const codexBanner = st.codex_ok
+    ? `<div class="banner ok">已找到 codex：${esc(st.codex_version)}</div>`
+    : `<div class="banner err">找不到可用的 codex（路径「${esc(st.codex_bin)}」跑不起来）。请填写 codex 可执行文件的绝对路径。</div>`;
+  const metaitem = (k, v) => `<div class="meta-item"><div class="mk">${k}</div><div class="mv">${esc(v || '—')}</div></div>`;
+  return `<div class="page">
+    <div class="page-head"><div><h1 class="page-title">设<span class="grad">置</span></h1><div class="page-sub">数据目录、配置文件、模型参数与 codex 路径。程序（.app）与数据目录都可以完全离开 ~/.hermes。</div></div></div>
+    <form class="set-wrap" id="settingsRoot" data-form="settings">
+      ${bins.join('')}
+      <div class="set-card">
+        <h3>数据目录</h3>
+        <div class="set-desc">数据库、日志、worktree 都放在这里。保存后需重启应用生效；原目录里的文件不会自动搬过去。<br>留空＝恢复默认目录 ${esc(st.data_dir_default)}。支持绝对路径或以 ~/ 开头。</div>
+        <div class="path-row">
+          <div class="path-box">当前生效：${esc(st.data_dir)}</div>
+          <button type="button" class="btn sm" data-act="open-path" data-kind="data">${IC.folder} 打开</button>
+        </div>
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>数据目录路径 <span class="hint">留空用默认</span></label><input class="inp mono" name="data_dir" value="${esc(st.data_dir_setting || '')}" placeholder="${esc(st.data_dir_default)}" /></div>
+          <div class="field"><label>来源</label><div class="path-box">${esc(srcLabel)}</div></div>
+        </div>
+        <div class="set-foot"><span class="grow"></span><button class="btn primary" type="submit">保存设置</button></div>
+      </div>
+
+      <div class="set-card">
+        <h3>落盘位置</h3>
+        <div class="meta-grid">
+          ${metaitem('数据库', st.db_path)}
+          ${metaitem('数据库大小', fmtBytes(st.db_size))}
+          ${metaitem('配置文件', st.config_file)}
+          ${metaitem('worktrees', st.worktrees_dir)}
+          ${metaitem('日志目录', st.logs_dir)}
+          ${metaitem('程序可执行文件', st.app_exe)}
+          ${metaitem('程序所在目录', st.app_dir)}
+          ${metaitem('版本', `v${st.version} · WIP 上限 ${st.wip_limit}`)}
+        </div>
+        <div class="set-foot">
+          <button type="button" class="btn sm" data-act="open-path" data-kind="config">${IC.folder} 配置目录</button>
+          <button type="button" class="btn sm" data-act="open-path" data-kind="worktrees">${IC.folder} worktrees</button>
+          <button type="button" class="btn sm" data-act="open-path" data-kind="app">${IC.folder} 程序目录</button>
+        </div>
+      </div>
+
+      <div class="set-card">
+        <h3>Codex 与模型</h3>
+        <div class="set-desc">派发任务和需求对话都调用这个可执行文件。参数改动保存后对下一次派发/对话立即生效，无需重启。</div>
+        ${codexBanner}
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>codex 可执行文件 <span class="hint">留空＝PATH 里的 codex</span></label><input class="inp mono" name="codex_bin" value="${esc(st.codex_bin_setting || '')}" placeholder="${esc(st.codex_bin_env || 'codex')}" /></div>
+          <div class="field"><label>生效路径</label><div class="path-box">${esc(st.codex_bin)}${st.codex_bin_env ? '（来自 FLC_CODEX_BIN）' : ''}</div></div>
+        </div>
+        <div class="field"><label>额外参数 <span class="hint">留空＝默认（${esc(st.codex_args_default)}）</span></label><input class="inp mono" name="codex_args" value="${esc(st.codex_args_setting || '')}" placeholder="${esc(st.codex_args_default)}" /></div>
+        <div class="meta-grid">
+          ${metaitem('当前生效参数', st.codex_args)}
+          ${metaitem('参数来源', argsSrc)}
+        </div>
+        <div class="set-foot"><span class="grow"></span><button class="btn primary" type="submit">保存设置</button></div>
+      </div>
+    </form>
+  </div>`;
+}
+
 // ---------- 事件绑定 ----------
 
 function bind() {
@@ -809,12 +1136,21 @@ function bind() {
     if (e.target.id === 'projSelect') {
       S.projectId = e.target.value;
       localStorage.setItem('flc.project', S.projectId);
+      resetChatState();
       await tick();
     } else if (e.target.id === 'autoToggle') {
       try { await inv('set_auto_dispatch', { on: e.target.checked }); toast(e.target.checked ? '自动派发已开' : '自动派发已关', 'ok'); await tick(); } catch (err) { toast(String(err), 'err'); }
     }
   });
+  document.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'chatInput') S.chat.draft = e.target.value;
+  });
   document.addEventListener('keydown', (e) => {
+    if (e.target && e.target.id === 'chatInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (!S.chat.busy) sendChat();
+      return;
+    }
     if (e.key === 'Escape') {
       if (S.modal) { closeModal(); return; }
       if (S.drawerId) { S.drawerId = null; S.detail = null; renderDrawer(); }
@@ -859,36 +1195,6 @@ async function init() {
     updateElapsed();
     if (S.live.runId && S.boot?.active_run && S.live.runId !== S.boot.active_run.id) { S.live = { runId: null, text: '' }; }
   }, 1000);
-  startStars();
-}
-
-// 星尘背景
-function startStars() {
-  const cv = document.getElementById('stars');
-  if (!cv) return;
-  const ctx = cv.getContext('2d');
-  let w, h, stars = [];
-  const resize = () => {
-    w = cv.width = window.innerWidth * Math.min(devicePixelRatio, 2);
-    h = cv.height = window.innerHeight * Math.min(devicePixelRatio, 2);
-    stars = Array.from({ length: 90 }, () => ({ x: Math.random() * w, y: Math.random() * h, r: Math.random() * 1.3 + 0.2, s: Math.random() * 0.25 + 0.05, a: Math.random() * 0.6 + 0.15, p: Math.random() * Math.PI * 2 }));
-  };
-  resize();
-  window.addEventListener('resize', resize);
-  const loop = (t) => {
-    ctx.clearRect(0, 0, w, h);
-    for (const s of stars) {
-      s.y -= s.s;
-      if (s.y < -5) { s.y = h + 5; s.x = Math.random() * w; }
-      const a = s.a * (0.65 + 0.35 * Math.sin(t / 1400 + s.p));
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r * Math.min(devicePixelRatio, 2), 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(180, 210, 255, ${a})`;
-      ctx.fill();
-    }
-    requestAnimationFrame(loop);
-  };
-  requestAnimationFrame(loop);
 }
 
 init();

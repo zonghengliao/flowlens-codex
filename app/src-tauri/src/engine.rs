@@ -18,15 +18,28 @@ pub struct Engine {
     pub app: Option<tauri::AppHandle>,
 }
 
-pub fn codex_version() -> String {
-    std::process::Command::new("codex")
+pub fn codex_version_for(bin: &str) -> String {
+    let binspec = if bin.trim().is_empty() {
+        "codex"
+    } else {
+        bin.trim()
+    };
+    std::process::Command::new(binspec)
         .arg("--version")
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "不可用".into())
 }
+
+pub fn codex_version() -> String {
+    codex_version_for("codex")
+}
+
+/// 默认调用的模型参数：FlowLens 的任务卡固定用 DeepSeek 官方 flash（可在设置页改）
+pub const DEFAULT_CODEX_ARGS: &str = "-c model_provider=deepseek -c model=deepseek-flash";
 
 fn emit(app: &Option<tauri::AppHandle>, payload: Value) {
     use tauri::Emitter;
@@ -245,12 +258,22 @@ impl Engine {
             .unwrap_or(Value::Null);
         let db_path = db::data_dir().join("flowlens-codex.db");
         let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        let codex_bin = get_setting(&c, "codex_bin")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("FLC_CODEX_BIN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "codex".into());
+        drop(c);
         json!({
             "counts": counts, "projects": projects, "pending_approvals": pending_approvals,
             "pending_memories": pending_memories, "done_today": done_today,
             "active_run": active_run, "db_size": db_size, "data_dir": db::data_dir().to_string_lossy(),
-            "codex_version": codex_version(), "wip_limit": WIP_LIMIT,
-            "auto_dispatch": get_setting(&c, "auto_dispatch").map(|s| s == "true").unwrap_or(false),
+            "codex_version": codex_version_for(&codex_bin), "wip_limit": WIP_LIMIT,
+            "auto_dispatch": self.auto_dispatch(),
         })
     }
 
@@ -745,6 +768,7 @@ impl Engine {
     }
 
     pub fn dispatch(&self, task_id: &str) -> Result<String, String> {
+        let (bin, extra_args) = self.codex_launch();
         let (pre, attempt, run_id, wt, branch, thread_prompt, dev_instructions, _pack_id) = {
             let c = self.db.lock().unwrap();
             let pre = self.preflight(&c, task_id)?;
@@ -863,6 +887,8 @@ impl Engine {
                 db: db.clone(),
                 app: eng.app.clone(),
                 signal_tx: tx,
+                bin: bin.clone(),
+                extra_args: extra_args.clone(),
             }) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1931,5 +1957,758 @@ impl Engine {
             }
         }
         json!(out)
+    }
+}
+
+// ============================================================
+// v2：设置 / 路径 / 需求对话（追加实现，不改上面已有逻辑）
+// ============================================================
+
+/// 从模型回复里提取 ```flc-tasks 代码块：返回（去掉代码块后的正文, 任务提案列表）。
+/// 代码块不存在或 JSON 坏了都不报错——正文原样保留，提案为空，避免把用户的对话搞丢。
+pub fn parse_task_proposals(text: &str) -> (String, Vec<Value>) {
+    const FENCE: &str = "```flc-tasks";
+    let Some(start) = text.find(FENCE) else {
+        return (text.trim().to_string(), vec![]);
+    };
+    let after = start + FENCE.len();
+    let rest = &text[after..];
+    let Some(end_rel) = rest.find("```") else {
+        return (text.trim().to_string(), vec![]);
+    };
+    let json_str = rest[..end_rel].trim();
+    let end_abs = after + end_rel + 3;
+    let Ok(v) = serde_json::from_str::<Value>(json_str) else {
+        return (text.trim().to_string(), vec![]);
+    };
+    let tasks = normalize_proposals(&v);
+    let mut joined = String::new();
+    joined.push_str(text[..start].trim_end());
+    joined.push_str(text[end_abs..].trim_start());
+    let mut out = String::new();
+    let mut blanks = 0usize;
+    for line in joined.lines() {
+        if line.trim().is_empty() {
+            blanks += 1;
+            if blanks > 1 {
+                continue;
+            }
+        } else {
+            blanks = 0;
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    (out.trim().to_string(), tasks)
+}
+
+fn normalize_proposals(v: &Value) -> Vec<Value> {
+    const ROLES: [&str; 5] = [
+        "role-dev",
+        "role-architect",
+        "role-qa",
+        "role-reviewer",
+        "role-product",
+    ];
+    let arr = v
+        .get("tasks")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (i, t) in arr.iter().enumerate() {
+        let title = t
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let role = t
+            .get("role_id")
+            .and_then(|x| x.as_str())
+            .and_then(|r| ROLES.iter().find(|x| **x == r).copied())
+            .unwrap_or("role-dev");
+        let spec = t
+            .get("spec_md")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let acceptance: Vec<String> = t
+            .get("acceptance")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let verify = t
+            .get("verify_cmd")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let deps: Vec<usize> = t
+            .get("depends_on")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64())
+                    .map(|n| n as usize)
+                    .filter(|n| *n < i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(json!({
+            "index": i,
+            "title": title,
+            "role_id": role,
+            "spec_md": spec,
+            "acceptance": acceptance,
+            "verify_cmd": verify,
+            "depends_on": deps,
+        }));
+    }
+    out
+}
+
+impl Engine {
+    pub fn auto_dispatch(&self) -> bool {
+        let c = self.db.lock().unwrap();
+        get_setting(&c, "auto_dispatch")
+            .map(|s| s == "true")
+            .unwrap_or(false)
+    }
+
+    /// 生效的 codex 可执行文件：FLC_CODEX_BIN > 设置 codex_bin > "codex"
+    pub fn codex_bin(&self) -> String {
+        if let Ok(b) = std::env::var("FLC_CODEX_BIN") {
+            if !b.trim().is_empty() {
+                return b.trim().to_string();
+            }
+        }
+        let c = self.db.lock().unwrap();
+        get_setting(&c, "codex_bin")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "codex".into())
+    }
+
+    /// 生效的 codex 额外参数：FLC_CODEX_ARGS > 设置 codex_args > 默认（深索 flash）
+    pub fn codex_args(&self) -> (String, &'static str) {
+        if let Ok(a) = std::env::var("FLC_CODEX_ARGS") {
+            if !a.trim().is_empty() {
+                return (a.trim().to_string(), "env");
+            }
+        }
+        let c = self.db.lock().unwrap();
+        match get_setting(&c, "codex_args")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(a) => (a, "setting"),
+            None => (DEFAULT_CODEX_ARGS.to_string(), "default"),
+        }
+    }
+
+    pub fn codex_launch(&self) -> (String, Vec<String>) {
+        let (args, _) = self.codex_args();
+        let extra = args
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        (self.codex_bin(), extra)
+    }
+
+    /// 设置界面需要的全部信息：数据/配置/程序路径、生效值、来源
+    pub fn settings_info(&self) -> Value {
+        let (codex_args, args_src) = self.codex_args();
+        let codex_bin = self.codex_bin();
+        let (setting_bin, setting_args, auto) = {
+            let c = self.db.lock().unwrap();
+            (
+                get_setting(&c, "codex_bin").unwrap_or_default(),
+                get_setting(&c, "codex_args").unwrap_or_default(),
+                get_setting(&c, "auto_dispatch")
+                    .map(|s| s == "true")
+                    .unwrap_or(false),
+            )
+        };
+        let data_dir = db::data_dir();
+        let db_path = data_dir.join("flowlens-codex.db");
+        let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        let cfg = db::read_config();
+        let data_dir_setting = cfg
+            .get("data_dir")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let exe = std::env::current_exe().ok();
+        let app_dir = exe
+            .as_ref()
+            .and_then(|p| p.parent().map(|x| x.to_path_buf()));
+        let ver = codex_version_for(&codex_bin);
+        json!({
+            "data_dir": data_dir.to_string_lossy(),
+            "data_dir_source": db::data_dir_source(),
+            "data_dir_setting": data_dir_setting,
+            "data_dir_default": db::default_data_dir().to_string_lossy(),
+            "env_data_dir": std::env::var("FLC_DATA_DIR").unwrap_or_default(),
+            "config_dir": db::config_dir().to_string_lossy(),
+            "config_file": db::config_file().to_string_lossy(),
+            "db_path": db_path.to_string_lossy(),
+            "db_size": db_size,
+            "worktrees_dir": data_dir.join("worktrees").to_string_lossy(),
+            "logs_dir": data_dir.join("logs").to_string_lossy(),
+            "app_exe": exe.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            "app_dir": app_dir.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            "codex_bin": codex_bin,
+            "codex_bin_setting": setting_bin,
+            "codex_bin_env": std::env::var("FLC_CODEX_BIN").unwrap_or_default(),
+            "codex_version": ver,
+            "codex_ok": ver != "不可用",
+            "codex_args": codex_args,
+            "codex_args_source": args_src,
+            "codex_args_setting": setting_args,
+            "codex_args_default": DEFAULT_CODEX_ARGS,
+            "codex_args_env": std::env::var("FLC_CODEX_ARGS").unwrap_or_default(),
+            "wip_limit": WIP_LIMIT,
+            "auto_dispatch": auto,
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    }
+
+    /// 保存设置。data_dir 写进 config.json（启动期生效，需要重启）；
+    /// codex_bin / codex_args 写进 settings 表（下次派发/对话立刻生效）。
+    pub fn update_settings(&self, p: &Value) -> Result<Value, String> {
+        let mut restart_required = false;
+        if let Some(v) = p.get("data_dir").and_then(|x| x.as_str()) {
+            let t = v.trim();
+            let mut cfg = db::read_config();
+            if t.is_empty() {
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.remove("data_dir");
+                }
+            } else {
+                let expanded = db::expand_tilde(t);
+                let path = PathBuf::from(&expanded);
+                if !path.is_absolute() {
+                    return Err("数据目录要写绝对路径（或用 ~/ 开头）".into());
+                }
+                std::fs::create_dir_all(&path)
+                    .map_err(|e| format!("建不了这个目录：{expanded}（{e}）"))?;
+                let probe = path.join(".flc-write-probe");
+                std::fs::write(&probe, b"ok")
+                    .map_err(|e| format!("这个目录不可写：{expanded}（{e}）"))?;
+                let _ = std::fs::remove_file(&probe);
+                cfg["data_dir"] = json!(expanded);
+            }
+            db::write_config(&cfg)?;
+        }
+        {
+            let c = self.db.lock().unwrap();
+            let cur_dir: Option<PathBuf> = c
+                .query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
+                .ok()
+                .and_then(|f| PathBuf::from(f).parent().map(|x| x.to_path_buf()));
+            if let Some(cd) = cur_dir {
+                restart_required = cd != db::data_dir();
+            }
+            let now_t = now();
+            for key in ["codex_bin", "codex_args"] {
+                if let Some(v) = p.get(key).and_then(|x| x.as_str()) {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        let _ = c.execute("DELETE FROM settings WHERE key=?", params![key]);
+                    } else {
+                        if key == "codex_bin" && codex_version_for(t) == "不可用" {
+                            return Err(format!("找不到可执行的 codex：{t}"));
+                        }
+                        // settings 表存裸字符串（与 auto_dispatch 一致）：读侧不剥引号
+                        let _ = c.execute(
+                            "INSERT INTO settings(key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                            params![key, t, now_t],
+                        );
+                    }
+                }
+            }
+            db::audit(
+                &c,
+                "human",
+                "update_settings",
+                "settings",
+                json!({"keys": p}),
+            );
+        }
+        Ok(json!({
+            "ok": true,
+            "restart_required": restart_required,
+            "env_locked": db::data_dir_source() == "env",
+            "data_dir": db::data_dir().to_string_lossy(),
+        }))
+    }
+
+    /// 在系统文件管理器里打开指定目录（kind: data | config | app | worktrees）
+    pub fn open_path(&self, kind: &str) -> Result<Value, String> {
+        let exe = std::env::current_exe().ok();
+        let p: PathBuf = match kind {
+            "data" => db::data_dir(),
+            "config" => db::config_dir(),
+            "app" => exe
+                .as_ref()
+                .and_then(|x| x.parent().map(|y| y.to_path_buf()))
+                .ok_or("取不到程序所在目录")?,
+            "worktrees" => db::data_dir().join("worktrees"),
+            _ => return Err("未知目录".into()),
+        };
+        let _ = std::fs::create_dir_all(&p);
+        #[cfg(target_os = "macos")]
+        let r = std::process::Command::new("open").arg(&p).spawn();
+        #[cfg(windows)]
+        let r = std::process::Command::new("explorer").arg(&p).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let r = std::process::Command::new("xdg-open").arg(&p).spawn();
+        r.map_err(|e| format!("打不开目录: {e}"))?;
+        Ok(json!({"ok": true, "path": p.to_string_lossy()}))
+    }
+
+    // ---------- 需求对话 ----------
+
+    pub fn conversations(&self, project_id: Option<&str>) -> Value {
+        let c = self.db.lock().unwrap();
+        let pid = project_id.unwrap_or("");
+        let mut st = match c.prepare(
+            "SELECT c.id, c.project_id, c.title, c.summary, c.created_at, c.updated_at, \
+             (SELECT COUNT(*) FROM chat_messages m WHERE m.conversation_id=c.id), \
+             (SELECT content FROM chat_messages m WHERE m.conversation_id=c.id AND m.role='user' ORDER BY m.created_at ASC, m.rowid ASC LIMIT 1) \
+             FROM conversations c WHERE c.deleted_at IS NULL AND (?1='' OR c.project_id=?1) \
+             ORDER BY COALESCE(c.updated_at,c.created_at) DESC, c.rowid DESC LIMIT 80",
+        ) {
+            Ok(s) => s,
+            Err(_) => return json!([]),
+        };
+        let rows = st.query_map(params![pid], |r| {
+            let first: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
+            let preview: String = first.chars().take(60).collect();
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "project_id": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                "title": r.get::<_, String>(2)?,
+                "summary": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                "created_at": r.get::<_, i64>(4)?,
+                "updated_at": r.get::<_, Option<i64>>(5)?,
+                "message_count": r.get::<_, i64>(6)?,
+                "preview": preview,
+            }))
+        });
+        match rows {
+            Ok(it) => Value::Array(it.flatten().collect()),
+            Err(_) => json!([]),
+        }
+    }
+
+    pub fn create_conversation(&self, p: &Value) -> Result<Value, String> {
+        let project_id = p
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = p
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "新对话".into());
+        let id = new_id("cnv");
+        let t = now();
+        let c = self.db.lock().unwrap();
+        if !project_id.is_empty() {
+            let ok: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM projects WHERE id=? AND deleted_at IS NULL",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if ok == 0 {
+                return Err("项目不存在".into());
+            }
+        }
+        c.execute(
+            "INSERT INTO conversations(id,project_id,title,created_at,updated_at) VALUES(?,?,?,?,?)",
+            params![id, project_id, title, t, t],
+        )
+        .map_err(|e| format!("建对话失败: {e}"))?;
+        db::audit(
+            &c,
+            "human",
+            "create_conversation",
+            &id,
+            json!({"project_id": project_id}),
+        );
+        Ok(json!({"id": id, "project_id": project_id, "title": title}))
+    }
+
+    pub fn delete_conversation(&self, conv_id: &str) -> Result<(), String> {
+        let c = self.db.lock().unwrap();
+        let n = c
+            .execute(
+                "UPDATE conversations SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
+                params![now(), conv_id],
+            )
+            .map_err(|e| format!("删除对话失败: {e}"))?;
+        if n == 0 {
+            return Err("对话不存在".into());
+        }
+        db::audit(&c, "human", "delete_conversation", conv_id, json!({}));
+        Ok(())
+    }
+
+    pub fn chat_messages(&self, conv_id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let conv: Option<Value> = c
+            .query_row(
+                "SELECT id, project_id, title, created_at, updated_at FROM conversations WHERE id=? AND deleted_at IS NULL",
+                params![conv_id],
+                |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "project_id": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        "title": r.get::<_, String>(2)?,
+                        "created_at": r.get::<_, i64>(3)?,
+                        "updated_at": r.get::<_, Option<i64>>(4)?,
+                    }))
+                },
+            )
+            .ok();
+        let msgs: Vec<Value> = c
+            .prepare("SELECT id, role, content, meta_json, created_at FROM chat_messages WHERE conversation_id=? ORDER BY created_at ASC, rowid ASC")
+            .and_then(|mut st| {
+                st.query_map(params![conv_id], |r| {
+                    let meta_s: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+                    let meta: Value = serde_json::from_str(&meta_s).unwrap_or_else(|_| json!({}));
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "role": r.get::<_, String>(1)?,
+                        "content": r.get::<_, String>(2)?,
+                        "meta": meta,
+                        "created_at": r.get::<_, i64>(4)?,
+                    }))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        json!({"conversation": conv, "messages": msgs})
+    }
+
+    fn build_chat_prompt(
+        &self,
+        conv_id: &str,
+        project_id: &str,
+    ) -> Result<(String, PathBuf), String> {
+        let c = self.db.lock().unwrap();
+        let proj: Option<(String, String, String, String)> = if project_id.is_empty() {
+            None
+        } else {
+            c.query_row(
+                "SELECT name, description, repo_path, conventions_md FROM projects WHERE id=? AND deleted_at IS NULL",
+                params![project_id],
+                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?.unwrap_or_default())),
+            ).ok()
+        };
+        let repo_path = proj.as_ref().map(|p| p.2.clone()).unwrap_or_default();
+        let cwd = if !repo_path.is_empty() && Path::new(&repo_path).is_dir() {
+            PathBuf::from(&repo_path)
+        } else {
+            db::data_dir()
+        };
+        let roles: Vec<String> = c
+            .prepare("SELECT id, name FROM roles ORDER BY builtin DESC, id")
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    Ok(format!(
+                        "{}={}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?
+                    ))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let mut mems: Vec<String> = c
+            .prepare(
+                "SELECT kind, title, content FROM memories WHERE status='active' AND (scope_id=?1 OR scope='global') ORDER BY pinned DESC, use_count DESC, updated_at DESC LIMIT 6",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![project_id], |r| {
+                    let kind: String = r.get(0)?;
+                    let title: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+                    let content: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                    let cc: String = content.chars().take(200).collect();
+                    Ok(format!("- [{kind}] {title}：{cc}"))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        if mems.is_empty() {
+            mems.push("（暂无）".into());
+        }
+        let mut hist: Vec<(String, String)> = c
+            .prepare(
+                "SELECT role, content FROM chat_messages WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 14",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![conv_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        hist.reverse();
+        drop(c);
+        let mut prompt = String::new();
+        prompt.push_str("你是 FlowLens Codex 的「需求分析师 + 项目经理」。用户在「需求对话」里和你讨论要做的事：\n");
+        prompt.push_str("1. 用简洁中文回应，帮用户把需求问清楚；信息不够就提问，不要硬猜。\n");
+        prompt.push_str("2. 当需求已经明确到可以拆成执行任务时，在回答最末尾附上一个 ```flc-tasks 代码块，内容是纯 JSON（块内不要写注释和别的文字）：\n");
+        prompt.push_str("{\"tasks\":[{\"title\":\"动宾结构，不超过30字\",\"role_id\":\"role-dev\",\"spec_md\":\"任务简报：背景、要改什么、约束\",\"acceptance\":[\"可验证的验收标准\"],\"verify_cmd\":\"可选验证命令\",\"depends_on\":[]}]}\n");
+        prompt.push_str("规则：\n- 每个任务 15-30 分钟可完成、改动聚焦；大需求拆成 2-5 个子任务，用 depends_on（从 0 开始的索引）表达先后。\n");
+        prompt.push_str("- role_id 只能从下面角色清单里选；实现类用 role-dev，方案设计 role-architect，测试 role-qa，审查 role-reviewer，需求梳理 role-product。\n");
+        prompt.push_str("- 代码块之外的文字会直接显示给用户，保持精炼；还不需要建任务时不要输出代码块。\n- 只讨论需求和任务，不执行代码修改。\n\n");
+        if let Some((name, desc, repo, conv)) = &proj {
+            prompt.push_str(&format!(
+                "当前项目：{name}\n项目描述：{}\n仓库：{repo}\n",
+                if desc.is_empty() { "（无）" } else { desc }
+            ));
+            let cc: String = conv.chars().take(1200).collect();
+            if !cc.trim().is_empty() {
+                prompt.push_str(&format!("项目规约：\n{cc}\n"));
+            }
+        } else {
+            prompt.push_str("当前还没有绑定项目（任务会建到用户随后选择的项目里）。\n");
+        }
+        prompt.push_str(&format!("可用角色：{}\n", roles.join("，")));
+        prompt.push_str("相关生效记忆：\n");
+        prompt.push_str(&mems.join("\n"));
+        prompt.push_str("\n\n对话历史：\n");
+        for (role, content) in &hist {
+            let who = if role == "user" { "用户" } else { "助手" };
+            let cc: String = content.chars().take(1200).collect();
+            prompt.push_str(&format!("[{who}] {cc}\n"));
+        }
+        prompt.push_str("\n请回复用户最新一条消息。");
+        Ok((prompt, cwd))
+    }
+
+    /// 发一条消息：存用户消息 → 调 codex exec 拿回复 → 解析任务提案 → 存助手消息
+    pub fn send_chat(&self, p: &Value) -> Result<Value, String> {
+        let conv_id = p
+            .get("conversation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let text = p
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if conv_id.is_empty() {
+            return Err("缺少对话".into());
+        }
+        if text.is_empty() {
+            return Err("消息不能为空".into());
+        }
+        if text.chars().count() > 6000 {
+            return Err("单条消息太长了（最多 6000 字）".into());
+        }
+        let user_id = new_id("msg");
+        let t_user = now();
+        let project_id = {
+            let c = self.db.lock().unwrap();
+            let row: Option<(String, String)> = c
+                .query_row(
+                    "SELECT project_id, title FROM conversations WHERE id=? AND deleted_at IS NULL",
+                    params![conv_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                            r.get::<_, String>(1)?,
+                        ))
+                    },
+                )
+                .ok();
+            let Some((pid, title)) = row else {
+                return Err("对话不存在".into());
+            };
+            c.execute(
+                "INSERT INTO chat_messages(id,conversation_id,role,content,meta_json,created_at) VALUES(?,?,?,?,?,?)",
+                params![user_id, conv_id, "user", text, "{}", t_user],
+            )
+            .map_err(|e| format!("保存消息失败: {e}"))?;
+            let new_title = if title.trim().is_empty() || title == "新对话" {
+                text.chars().take(20).collect::<String>()
+            } else {
+                title
+            };
+            c.execute(
+                "UPDATE conversations SET updated_at=?, title=? WHERE id=?",
+                params![t_user, new_title, conv_id],
+            )
+            .ok();
+            pid
+        };
+        let (prompt, cwd) = self.build_chat_prompt(&conv_id, &project_id)?;
+        let (bin, extra) = self.codex_launch();
+        let res = codex::exec_once(&bin, &extra, &cwd, &prompt, Duration::from_secs(240));
+        let (content, meta) = match res {
+            Ok(reply) => {
+                let (clean, tasks) = parse_task_proposals(&reply);
+                let body = if clean.is_empty() {
+                    "（模型只返回了任务提案，没有正文）".to_string()
+                } else {
+                    clean
+                };
+                (body, json!({"tasks": tasks}))
+            }
+            Err(e) => (format!("（这次没能拿到回复：{e}）"), json!({"error": e})),
+        };
+        let asst_id = new_id("msg");
+        let t_asst = now();
+        let tasks = meta.get("tasks").cloned().unwrap_or(json!([]));
+        {
+            let c = self.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO chat_messages(id,conversation_id,role,content,meta_json,created_at) VALUES(?,?,?,?,?,?)",
+                params![asst_id, conv_id, "assistant", content, meta.to_string(), t_asst],
+            )
+            .map_err(|e| format!("保存回复失败: {e}"))?;
+            let summary: String = content.chars().take(160).collect();
+            c.execute(
+                "UPDATE conversations SET updated_at=?, summary=? WHERE id=?",
+                params![t_asst, summary, conv_id],
+            )
+            .ok();
+        }
+        Ok(json!({
+            "ok": true,
+            "conversation_id": conv_id,
+            "user_message_id": user_id,
+            "assistant": {
+                "id": asst_id, "role": "assistant", "content": content,
+                "meta": meta, "created_at": t_asst,
+            },
+            "tasks": tasks,
+        }))
+    }
+
+    /// 直接写入一条对话消息（脚本/测试/演示用，不经过模型）
+    pub fn chat_seed(&self, p: &Value) -> Result<Value, String> {
+        let conv_id = p
+            .get("conversation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let role = p
+            .get("role")
+            .and_then(|v| v.as_str())
+            .filter(|r| *r == "user" || *r == "assistant")
+            .unwrap_or("user")
+            .to_string();
+        let content = p
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tasks = match p.get("tasks") {
+            Some(Value::Array(a)) => normalize_proposal_array(a),
+            Some(Value::String(s)) => {
+                let v: Value = serde_json::from_str(s).unwrap_or(json!([]));
+                normalize_proposal_array(v.as_array().cloned().unwrap_or_default().as_slice())
+            }
+            _ => vec![],
+        };
+        let meta = if tasks.is_empty() {
+            json!({})
+        } else {
+            json!({ "tasks": tasks })
+        };
+        let id = new_id("msg");
+        let t = now();
+        let c = self.db.lock().unwrap();
+        let exists: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE id=? AND deleted_at IS NULL",
+                params![conv_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err("对话不存在".into());
+        }
+        c.execute(
+            "INSERT INTO chat_messages(id,conversation_id,role,content,meta_json,created_at) VALUES(?,?,?,?,?,?)",
+            params![id, conv_id, role, content, meta.to_string(), t],
+        )
+        .map_err(|e| format!("写入消息失败: {e}"))?;
+        if role == "user" {
+            c.execute(
+                "UPDATE conversations SET updated_at=?, title=CASE WHEN title IN ('','新对话') THEN ? ELSE title END WHERE id=?",
+                params![t, content.chars().take(20).collect::<String>(), conv_id],
+            )
+            .ok();
+        } else {
+            c.execute(
+                "UPDATE conversations SET updated_at=? WHERE id=?",
+                params![t, conv_id],
+            )
+            .ok();
+        }
+        Ok(json!({"id": id, "conversation_id": conv_id, "role": role, "tasks": tasks}))
+    }
+}
+
+fn normalize_proposal_array(arr: &[Value]) -> Vec<Value> {
+    normalize_proposals(&json!({ "tasks": arr }))
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    #[test]
+    fn parse_proposals_extracts_block_and_cleans_text() {
+        let raw = "好，我帮你拆成两个任务。\n\n```flc-tasks\n{\"tasks\":[{\"title\":\"建登录页\",\"role_id\":\"role-dev\",\"spec_md\":\"做页面\",\"acceptance\":[\"能登录\",\"  \"],\"depends_on\":[]},{\"title\":\"补接口测试\",\"role_id\":\"role-qa\",\"depends_on\":[0,9]},{\"title\":\"  \"}]}\n```\n";
+        let (clean, tasks) = parse_task_proposals(raw);
+        assert_eq!(clean, "好，我帮你拆成两个任务。");
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["title"], "建登录页");
+        assert_eq!(tasks[0]["acceptance"], json!(["能登录"]));
+        assert_eq!(tasks[1]["role_id"], "role-qa");
+        assert_eq!(tasks[1]["depends_on"], json!([0]));
+    }
+
+    #[test]
+    fn parse_proposals_tolerates_missing_or_broken_block() {
+        let (c1, t1) = parse_task_proposals("先聊聊需求吧");
+        assert_eq!(c1, "先聊聊需求吧");
+        assert!(t1.is_empty());
+        let raw = "说明\n```flc-tasks\n{不是 JSON}\n```";
+        let (c2, t2) = parse_task_proposals(raw);
+        assert_eq!(c2, raw);
+        assert!(t2.is_empty());
+        let (c3, t3) = parse_task_proposals(
+            "说明\n```flc-tasks\n{\"tasks\":[{\"title\":\"x\",\"role_id\":\"胡说\"}]}\n```",
+        );
+        assert_eq!(c3, "说明");
+        assert_eq!(t3[0]["role_id"], "role-dev");
     }
 }

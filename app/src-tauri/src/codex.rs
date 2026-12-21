@@ -42,6 +42,116 @@ pub struct SpawnArgs {
     pub db: Arc<Mutex<Connection>>,
     pub app: Option<tauri::AppHandle>,
     pub signal_tx: mpsc::Sender<Signal>,
+    /// codex 可执行文件（来自设置，默认 "codex"）
+    pub bin: String,
+    /// 透传给 codex 的额外参数（来自设置，如 -c model_provider=deepseek -c model=deepseek-flash）
+    pub extra_args: Vec<String>,
+}
+
+/// 一次性执行 `codex exec`（对话页用）：只读沙箱、免审批、结果写 -o 文件，带超时。
+pub fn exec_once(
+    bin: &str,
+    extra_args: &[String],
+    cwd: &std::path::Path,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::time::Instant;
+    let out_file = std::env::temp_dir().join(format!("{}.txt", new_id("chat")));
+    let mut cmd = Command::new(bin);
+    cmd.arg("exec")
+        .arg("--skip-git-repo-check")
+        .arg("--sandbox")
+        .arg("read-only")
+        .arg("-c")
+        .arg("approval_policy=\"never\"")
+        .arg("-C")
+        .arg(cwd)
+        .arg("-o")
+        .arg(&out_file)
+        .args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 codex 失败（{bin}）: {e}"))?;
+    if let Some(mut si) = child.stdin.take() {
+        let p = prompt.to_string();
+        std::thread::spawn(move || {
+            let _ = si.write_all(p.as_bytes());
+        });
+    }
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(mut so) = child.stdout.take() {
+        let txo = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = so.read_to_string(&mut buf);
+            let _ = txo.send(buf);
+        });
+    }
+    let (te, re) = mpsc::channel::<String>();
+    if let Some(mut se) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = se.read_to_string(&mut buf);
+            let _ = te.send(buf);
+        });
+    }
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&out_file);
+                    return Err(format!(
+                        "对话超时（{} 秒内 codex 没有返回结果）",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&out_file);
+                return Err(format!("等待 codex 失败: {e}"));
+            }
+        }
+    };
+    let _stdout = rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
+    let stderr = re.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
+    let last = std::fs::read_to_string(&out_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&out_file);
+    if last.is_empty() {
+        if !status.success() {
+            let tail: String = stderr
+                .chars()
+                .rev()
+                .take(500)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            return Err(format!(
+                "codex 退出异常（{}）: {}",
+                status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "被信号终止".into()),
+                tail.trim()
+            ));
+        }
+        return Err("codex 没有返回内容".into());
+    }
+    Ok(last)
 }
 
 fn emit(app: &Option<tauri::AppHandle>, payload: Value) {
@@ -91,13 +201,16 @@ fn item_brief(item: &Value) -> Value {
 }
 
 pub fn spawn(args: SpawnArgs) -> Result<CodexSession, String> {
-    let mut cmd = Command::new("codex");
+    let bin = if args.bin.trim().is_empty() {
+        "codex".to_string()
+    } else {
+        args.bin.clone()
+    };
+    let mut cmd = Command::new(&bin);
     cmd.arg("app-server");
-    // 可选：FLC_CODEX_ARGS 透传额外参数（例如 "-c model_provider=deepseek -c model=deepseek-v4.1-flash"）
-    if let Ok(extra) = std::env::var("FLC_CODEX_ARGS") {
-        for a in extra.split_whitespace() {
-            cmd.arg(a);
-        }
+    // 额外参数（由引擎按「环境变量 FLC_CODEX_ARGS > 设置 codex_args > 默认深索 flash」解析后传入）
+    for a in &args.extra_args {
+        cmd.arg(a);
     }
     let mut child = cmd
         .stdin(Stdio::piped())

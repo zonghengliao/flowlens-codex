@@ -27,20 +27,178 @@ pub fn new_id(prefix: &str) -> String {
     format!("{}_{:x}{:03x}{:02x}{:03x}", prefix, now(), n, ms, pid)
 }
 
-/// 数据目录：FLC_DATA_DIR 优先，否则 ~/.flowlens-codex
+fn home_dir() -> PathBuf {
+    // Windows 用 USERPROFILE，其余用 HOME
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 展开开头的 ~（配置里允许写 ~/xxx）
+pub fn expand_tilde(p: &str) -> String {
+    let t = p.trim();
+    if t == "~" {
+        return home_dir().to_string_lossy().to_string();
+    }
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        return home_dir().join(rest).to_string_lossy().to_string();
+    }
+    t.to_string()
+}
+
+/// 应用配置目录（独立于数据目录，只放 config.json）：
+/// FLC_CONFIG_DIR > macOS ~/Library/Application Support/FlowLens Codex > Windows %APPDATA%\FlowLens Codex > ~/.config/flowlens-codex
+pub fn config_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("FLC_CONFIG_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(expand_tilde(&d));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().join("Library/Application Support/FlowLens Codex")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData/Roaming"))
+            .join("FlowLens Codex")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config"))
+            .join("flowlens-codex")
+    }
+}
+
+pub fn config_file() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+/// 默认数据目录（与程序文件、~/.hermes 都无关）：
+/// macOS ~/Library/Application Support/FlowLens Codex/data > Windows %LOCALAPPDATA%\FlowLens Codex\data > ~/.local/share/flowlens-codex
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        config_dir().join("data")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData/Local"))
+            .join("FlowLens Codex")
+            .join("data")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".local/share"))
+            .join("flowlens-codex")
+    }
+}
+
+/// 读应用配置（config.json）。不存在或损坏时返回空对象，不报错。
+pub fn read_config() -> Value {
+    std::fs::read_to_string(config_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+pub fn write_config(cfg: &Value) -> Result<(), String> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建配置目录失败: {e}"))?;
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    std::fs::write(config_file(), text).map_err(|e| format!("写入配置失败: {e}"))
+}
+
+/// 配置里的数据目录（未设置或为空返回 None）
+pub fn config_data_dir() -> Option<PathBuf> {
+    let cfg = read_config();
+    cfg.get("data_dir")
+        .and_then(|v| v.as_str())
+        .map(expand_tilde)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// 旧版默认数据目录（v1 落在 ~/.flowlens-codex），仅用于一次性迁移
+pub fn legacy_data_dir() -> PathBuf {
+    home_dir().join(".flowlens-codex")
+}
+
+/// 生效数据目录：FLC_DATA_DIR 环境变量 > 设置里的 data_dir > 系统默认位置
 pub fn data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("FLC_DATA_DIR") {
         if !d.trim().is_empty() {
-            return PathBuf::from(d);
+            return PathBuf::from(expand_tilde(&d));
         }
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".flowlens-codex")
+    if let Some(d) = config_data_dir() {
+        return d;
+    }
+    default_data_dir()
+}
+
+/// 数据目录来源，给设置界面显示：env / config / default
+pub fn data_dir_source() -> &'static str {
+    if std::env::var("FLC_DATA_DIR")
+        .map(|d| !d.trim().is_empty())
+        .unwrap_or(false)
+    {
+        "env"
+    } else if config_data_dir().is_some() {
+        "config"
+    } else {
+        "default"
+    }
+}
+
+/// 从旧目录（~/.flowlens-codex）搬到新默认目录：只在目标还没有库、且不是环境变量指定时做一次。
+fn migrate_legacy_data(dir: &std::path::Path) {
+    if data_dir_source() == "env" {
+        return;
+    }
+    if dir.join("flowlens-codex.db").exists() {
+        return;
+    }
+    let legacy = legacy_data_dir();
+    if !legacy.join("flowlens-codex.db").exists() || legacy == dir {
+        return;
+    }
+    for name in [
+        "flowlens-codex.db",
+        "flowlens-codex.db-wal",
+        "flowlens-codex.db-shm",
+    ] {
+        let src = legacy.join(name);
+        if src.exists() {
+            let _ = std::fs::copy(&src, dir.join(name));
+        }
+    }
 }
 
 pub fn open() -> Result<Connection, String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建数据目录失败: {e}"))?;
+    migrate_legacy_data(&dir);
     let path = dir.join("flowlens-codex.db");
     let conn = Connection::open(&path).map_err(|e| format!("打开数据库失败: {e}"))?;
     conn.execute_batch(
@@ -156,6 +314,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY, value_json TEXT DEFAULT 'null', updated_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY, project_id TEXT DEFAULT '', title TEXT DEFAULT '新对话',
+  summary TEXT DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER, deleted_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '', meta_json TEXT DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_conv ON chat_messages(conversation_id, created_at);
 "#;
 
 pub fn seed(conn: &Connection) -> Result<(), String> {

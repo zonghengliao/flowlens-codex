@@ -232,8 +232,42 @@ fn main() {
             arg(&args, "--status").as_deref(),
         )),
         "runs" => Ok(eng.runs(30)),
+        "settings" => Ok(eng.settings_info()),
+        "settings-set" => {
+            let mut p = json!({});
+            for (flag, key) in [
+                ("--data-dir", "data_dir"),
+                ("--codex-bin", "codex_bin"),
+                ("--codex-args", "codex_args"),
+            ] {
+                if let Some(v) = arg(&args, flag) {
+                    p[key] = json!(v);
+                }
+            }
+            eng.update_settings(&p)
+        }
+        "open-path" => eng.open_path(&arg(&args, "--kind").unwrap_or_default()),
+        "conv-add" => eng.create_conversation(&json!({
+            "project_id": arg(&args, "--project").unwrap_or_default(),
+            "title": arg(&args, "--title").unwrap_or_default(),
+        })),
+        "conv-list" => Ok(eng.conversations(arg(&args, "--project").as_deref())),
+        "conv-delete" => eng
+            .delete_conversation(&arg(&args, "--id").unwrap_or_default())
+            .map(|_| json!({"ok": true})),
+        "chat-list" => Ok(eng.chat_messages(&arg(&args, "--conv").unwrap_or_default())),
+        "chat-add" => eng.chat_seed(&json!({
+            "conversation_id": arg(&args, "--conv").unwrap_or_default(),
+            "role": arg(&args, "--role").unwrap_or_else(|| "user".into()),
+            "content": arg(&args, "--content").unwrap_or_default(),
+            "tasks": arg(&args, "--tasks").unwrap_or_default(),
+        })),
+        "chat-send" => eng.send_chat(&json!({
+            "conversation_id": arg(&args, "--conv").unwrap_or_default(),
+            "text": arg(&args, "--text").unwrap_or_default(),
+        })),
         _ => {
-            println!("用法：flc-cli <bootstrap|project-add|project-list|project-update|project-delete|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs> [参数]");
+            println!("用法：flc-cli <bootstrap|project-add|project-list|project-update|project-delete|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs|settings|settings-set|open-path|conv-add|conv-list|conv-delete|chat-list|chat-add|chat-send> [参数]");
             return;
         }
     };

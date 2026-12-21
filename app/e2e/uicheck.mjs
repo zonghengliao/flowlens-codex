@@ -91,11 +91,21 @@ function invokeMap(cmd, p = {}) {
     case 'recent_activity': return cli(['activity', '--limit', s(p.limit || 50)]);
     case 'set_auto_dispatch': return cli(['auto-dispatch', '--on', p.on ? '1' : '0']);
     case 'save_handoff_memory': return cli(['handoff-memory', ...opt('--task', p.task_id), ...opt('--kind', p.kind), ...opt('--title', p.title), ...opt('--content', p.content)]);
+    case 'audit_log': return cli(['activity', '--limit', s(p.limit || 60)]);
+    case 'settings_info': return cli(['settings']);
+    case 'update_settings': return cli(['settings-set', ...opt('--data-dir', p.data_dir), ...opt('--codex-bin', p.codex_bin), ...opt('--codex-args', p.codex_args)]);
+    case 'open_path': return cli(['open-path', '--kind', s(p.kind || 'data')]);
+    case 'list_conversations': return cli(['conv-list', ...opt('--project', p.project_id)]);
+    case 'create_conversation': return cli(['conv-add', ...opt('--project', p.project_id), ...opt('--title', p.title)]);
+    case 'delete_conversation': return cli(['conv-delete', '--id', s(p.id)]);
+    case 'chat_messages': return cli(['chat-list', '--conv', s(p.conversation_id)]);
+    case 'send_chat': return cli(['chat-send', '--conv', s(p.conversation_id), '--text', s(p.text)]);
     default: throw new Error(`uicheck：界面调用了未映射的后端命令 ${cmd}`);
   }
 }
 
 // ---------- 造数据 ----------
+let SEEDED_PROJECT = null;
 function seed() {
   if (!REPO) { console.error('--seed 需要同时给 --repo <git 仓库路径>'); process.exit(2); }
   const existing = cli(['project-list']).find((x) => x.repo_path === REPO);
@@ -103,6 +113,7 @@ function seed() {
     '--desc', 'FlowLens Codex 界面自检项目', '--build', 'cargo build --release', '--test', 'cargo test',
     '--conv', '所有改动都在独立 worktree 中进行；提交信息用中文。']);
   const P = prj.id;
+  SEEDED_PROJECT = P;
   const have = new Set(cli(['task-list', '--project', P]).map((t) => t.title));
   const tid = (title) => (cli(['task-list', '--project', P]).find((t) => t.title === title) || {}).id;
   const add = (args, title) => (have.has(title) ? tid(title) : cli(['task-add', '--project', P, ...args, '--title', title]).id);
@@ -323,7 +334,54 @@ try {
   await shot('07-activity');
   report.push('活动审计 ✓');
 
-  // 8) 新建任务弹窗（打开看结构）
+  // 8) 需求对话（新对话 + 输入草稿）
+  await gotoPage('chat');
+  await waitText('需求对话');
+  await page.waitForSelector('.chat-wrap', { timeout: 8000 });
+  const cn = page.locator('[data-act="chat-new"]').first();
+  if (await cn.count()) { await cn.click(); await page.waitForTimeout(900); }
+  await page.waitForSelector('#chatInput', { timeout: 8000 });
+  await page.fill('#chatInput', 'uicheck 草稿：给项目加一个导出接口');
+  await page.waitForTimeout(400);
+  await shot('09-chat');
+  report.push('需求对话 ✓');
+  // 9b) 对话 → 任务提案 → 点「创建任务」真的落库（chat-add 造一条带提案的助手消息）
+  if (SEEDED_PROJECT) {
+    const conv = cli(['conv-list', '--project', SEEDED_PROJECT])[0];
+    if (conv) {
+      cli(['chat-add', '--conv', conv.id, '--role', 'assistant', '--content', '我把需求整理成了任务提案，确认后点创建。',
+        '--tasks', JSON.stringify([{ title: 'uicheck 对话创建的任务', spec_md: '由需求对话提案创建', acceptance: ['任务出现在看板'], role_id: 'role-dev', verify_cmd: 'echo ok' }])]);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#nav .nav-item', { timeout: 15000 });
+      await page.waitForTimeout(700);
+      await gotoPage('chat');
+      await page.waitForSelector('[data-act="chat-create"]', { timeout: 8000 });
+      await shot('09b-chat-proposal');
+      await page.locator('[data-act="chat-create"]').first().click();
+      await page.waitForTimeout(1200);
+      await shot('09c-chat-created');
+      const created = cli(['task-list', '--project', SEEDED_PROJECT]).some((t) => t.title === 'uicheck 对话创建的任务');
+      if (!created) { failed = true; report.push('对话提案创建任务失败'); }
+      else report.push('对话创建任务 ✓');
+    }
+  }
+
+  // 9) 设置（数据目录/落盘位置/Codex）
+  await gotoPage('settings');
+  await waitText('数据目录');
+  await page.waitForSelector('form[data-form="settings"]', { timeout: 8000 });
+  await page.waitForTimeout(600);
+  await shot('10-settings');
+  const hasDir = await page.locator('form[data-form="settings"] [name="data_dir"]').count();
+  const hasBin = await page.locator('form[data-form="settings"] [name="codex_bin"]').count();
+  if (!hasDir || !hasBin) {
+    failed = true;
+    report.push('设置页字段缺失');
+  } else {
+    report.push('设置 ✓');
+  }
+
+  // 10) 新建任务弹窗（打开看结构）
   await gotoPage('board');
   const nt = page.locator('[data-act="new-task"]');
   if (await nt.count()) {
