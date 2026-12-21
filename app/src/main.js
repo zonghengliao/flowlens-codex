@@ -421,6 +421,19 @@ function renderOverview() {
     <div class="glass stat c4"><div class="v">${b.pending_memories || 0}<small>待审校</small></div><div class="k">${IC.brain} 候选记忆</div></div>
   </div>`;
 
+  const ins = b.insights || {};
+  const insightCard = `
+  <div class="glass insight-card">
+    <div class="card-head"><div class="card-title"><span class="dot"></span>执行洞察</div><span class="chip">累计 ${ins.runs_total || 0} 次运行</span></div>
+    <div class="ins-grid">
+      <div class="ins-item"><b>${ins.verify_rate ?? 0}%</b><span>验证通过率（${ins.verify_ok || 0}/${ins.verify_total || 0}）</span></div>
+      <div class="ins-item"><b>${ins.runs_total ? fmtDuration(ins.avg_duration_secs || 0) : '—'}</b><span>平均运行时长</span></div>
+      <div class="ins-item"><b>${ins.self_fix_rounds || 0}</b><span>自修轮次</span></div>
+      <div class="ins-item"><b>${fmtNum(ins.tokens_total || 0)}</b><span>累计 tokens · 缓存 ${fmtNum(ins.tokens_cached || 0)}</span></div>
+      <div class="ins-item"><b>${ins.approvals_auto || 0}</b><span>自动放行审批</span></div>
+    </div>
+  </div>`;
+
   const heroCard = `
   <div class="glass hero-card">
     <div class="hero-left">
@@ -517,6 +530,7 @@ function renderOverview() {
     </div>
     <div class="ov-hero">${heroCard}${donutCard}${weekBarsHtml(S.activity)}</div>
     ${statsHtml}
+    ${insightCard}
     <div class="ov-grid">${runCard}${actCard}</div>
   </div>`;
 }
@@ -568,7 +582,7 @@ function taskCard(t) {
 function renderBoard() {
   if (!S.projects.length) return renderOnboard();
   if (!S.tasks.length) {
-    return `<div class="page"><div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">还没有任务，建第一张卡开始跑</div></div><div class="head-actions"><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
+    return `<div class="page"><div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">还没有任务，建第一张卡开始跑</div></div><div class="head-actions"><button class="btn ghost" data-act="templates">模板</button><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
     <div class="glass empty" style="padding:70px 20px"><div style="font-size:34px;margin-bottom:10px">🗂</div>看板是空的。点右上角「新建任务」。</div></div>`;
   }
   const q = (S.boardQ || '').trim().toLowerCase();
@@ -593,7 +607,7 @@ function renderBoard() {
   const sub = (q || rq) ? `筛出 ${shown.length} / ${S.tasks.length} 个任务` : `${S.tasks.length} 个任务`;
   return `<div class="page" style="max-width:none">
     <div class="page-head"><div><h1 class="page-title">任务<span class="grad">看板</span></h1><div class="page-sub">${sub} · 点击卡片打开详情与交接包</div></div>
-    <div class="head-actions"><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
+    <div class="head-actions"><button class="btn ghost" data-act="templates">模板</button><button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button></div></div>
     <div class="board-bar">
       <input id="boardSearch" class="inp board-search" placeholder="搜索任务标题 / 简报…" value="${esc(S.boardQ || '')}" />
       <div class="role-chips">${roleChips}</div>
@@ -816,6 +830,7 @@ function renderDrawer() {
   acts += `<button class="btn ghost sm" data-act="export-task" data-id="${esc(t.id)}">${IC.file || IC.download || ''} 导出 .md</button>`;
   if (st !== 'running') acts += `<button class="btn ghost sm" data-act="edit-task" data-id="${esc(t.id)}">${IC.edit || ''} 编辑</button>`;
   acts += `<button class="btn ghost sm" data-act="clone-task" data-id="${esc(t.id)}">复制</button>`;
+  acts += `<button class="btn ghost sm" data-act="task-as-template" data-id="${esc(t.id)}">存为模板</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
   if (st !== 'running') acts += `<button class="btn ghost sm danger-text" data-act="delete-task" data-id="${esc(t.id)}">删除</button>`;
 
@@ -940,10 +955,10 @@ function openTaskModal(parentId = '', opts = {}) {
   const curParent = parentId || src.parent_id || '';
   const parentOpts = `<option value="">（无，顶层任务）</option>` + sortTasksByTree(S.tasks).filter((t) => t.status !== 'done' && t.status !== 'cancelled' && (!edit || t.id !== edit.id)).map((t) => `<option value="${esc(t.id)}" ${t.id === curParent ? 'selected' : ''}>${esc(t.title)}</option>`).join('');
   const acc = (src.acceptance || []).join('\n');
-  const titleVal = edit ? src.title : (opts.prefill ? `${src.title || ''}（副本）` : '');
+  const titleVal = edit ? src.title : (opts.tpl ? (src.title || '') : (opts.prefill ? `${src.title || ''}（副本）` : ''));
   const stVal = src.status === 'ready' ? 'ready' : 'todo';
   openModal(`<form class="modal" data-form="task"${edit ? ` data-id="${esc(edit.id)}"` : ''}>
-    <h3>${edit ? '编辑任务' : (opts.prefill ? '复制为新任务' : '新建任务')}</h3><div class="msub">${edit ? '改标题、简报、验收或验证命令；运行中的任务要先中断。' : '写清简报与验收标准；派发时自动生成上下文包并开独立 worktree。'}</div>
+    <h3>${edit ? '编辑任务' : (opts.tpl ? '从模板新建任务' : (opts.prefill ? '复制为新任务' : '新建任务'))}</h3><div class="msub">${edit ? '改标题、简报、验收或验证命令；运行中的任务要先中断。' : '写清简报与验收标准；派发时自动生成上下文包并开独立 worktree。'}</div>
     <div class="field"><label>标题</label><input class="inp" name="title" value="${esc(titleVal)}" placeholder="动宾结构，例如：修复登录页刷新丢状态" required /></div>
     <div class="form-row">
       ${edit ? '' : `<div class="field"><label>父任务 <span class="hint">可选</span></label><select class="inp" name="parent_id">${parentOpts}</select></div>`}
@@ -956,6 +971,50 @@ function openTaskModal(parentId = '', opts = {}) {
       ${edit ? '' : `<div class="field"><label>初始状态</label><select class="inp" name="status"><option value="todo" ${stVal === 'todo' ? 'selected' : ''}>待办</option><option value="ready" ${stVal === 'ready' ? 'selected' : ''}>就绪</option></select></div>`}
     </div>
     <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">${edit ? '保存修改' : '创建任务'}</button></div>
+  </form>`);
+}
+
+async function openTemplatesModal() {
+  let tpls = [];
+  try { tpls = await inv('list_templates'); } catch (e) { toast(String(e), 'err'); }
+  S.templates = tpls;
+  const rows = tpls.length ? tpls.map((t) => `<div class="tpl-row">
+      <div class="tpl-main">
+        <div class="tpl-name">${esc(t.name)}</div>
+        <div class="tpl-title">${esc(t.title)}</div>
+        <div class="tpl-meta"><span class="chip">${ROLE_ICON[t.role_id] || '🤖'} ${esc(t.role_name || t.role_id)}</span><span class="chip">${(t.acceptance || []).length} 条验收</span>${t.verify_cmd ? `<span class="chip mono">${esc(t.verify_cmd)}</span>` : ''}</div>
+      </div>
+      <div class="tpl-acts"><button class="btn primary sm" data-act="use-template" data-id="${esc(t.id)}">用此新建</button><button class="btn ghost sm danger-text" data-act="del-template" data-id="${esc(t.id)}">删除</button></div>
+    </div>`).join('') : '<div class="empty">还没有模板。把常做的任务存成模板，下次一键带出简报、验收和验证命令。</div>';
+  openModal(`<div class="modal">
+    <h3>任务模板</h3><div class="msub">常用任务一键复用：点「用此新建」会带着简报、验收标准、验证命令和角色打开新建任务表单。</div>
+    <div class="tpl-list">${rows}</div>
+    <div class="mfoot"><button type="button" class="btn primary" data-act="template-new">${IC.plus} 新建模板</button><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div>
+  </div>`);
+}
+
+function openTemplateFormModal() {
+  const roleOpts = (S.roles || []).map((r) => `<option value="${esc(r.id)}" ${r.id === 'role-dev' ? 'selected' : ''}>${ROLE_ICON[r.id] || '🤖'} ${esc(r.name)}</option>`).join('');
+  openModal(`<form class="modal" data-form="template">
+    <h3>新建模板</h3><div class="msub">模板名称相同的会覆盖更新。验收标准每行一条，验证命令可留空。</div>
+    <div class="form-row">
+      <div class="field"><label>模板名称</label><input class="inp" name="name" placeholder="例如：回归自检" /></div>
+      <div class="field"><label>角色</label><select class="inp" name="role_id">${roleOpts}</select></div>
+    </div>
+    <div class="field"><label>任务标题</label><input class="inp" name="title" required placeholder="例如：跑全量回归并汇总失败单" /></div>
+    <div class="field"><label>任务简报</label><textarea class="inp" name="spec_md" rows="3"></textarea></div>
+    <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3"></textarea></div>
+    <div class="field"><label>验证命令 <span class="hint">可选</span></label><input class="inp mono" name="verify_cmd" placeholder="如 cargo test --lib" /></div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">保存模板</button></div>
+  </form>`);
+}
+
+function openSaveTemplateModal(task) {
+  const def = (task.title || '').slice(0, 24);
+  openModal(`<form class="modal" data-form="save-template" data-id="${esc(task.id)}">
+    <h3>存为模板</h3><div class="msub">把「${esc(task.title)}」的简报、验收标准、验证命令和角色存成模板，下次可一键复用。</div>
+    <div class="field"><label>模板名称</label><input class="inp" name="name" value="${esc(def)}" required /></div>
+    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">存为模板</button></div>
   </form>`);
 }
 
@@ -1022,6 +1081,15 @@ async function submitForm(form) {
       closeModal(); toast('任务已创建', 'ok');
       await tick();
     }
+  } else if (f === 'template') {
+    const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
+    const r = await inv('add_template', { name: g('name'), title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd') });
+    toast(r.updated ? '同名模板已覆盖更新' : '模板已保存', 'ok');
+    await openTemplatesModal();
+  } else if (f === 'save-template') {
+    const r = await inv('save_task_as_template', { task_id: form.dataset.id, name: g('name') });
+    closeModal();
+    toast(r.updated ? '同名模板已覆盖更新' : '已存为模板', 'ok');
   } else if (f === 'memory') {
     await inv('add_memory', { scope: 'project', scope_id: S.projectId, kind: g('kind'), title: g('title'), content: g('content'), status: 'candidate', source_run_id: '' });
     closeModal(); toast('已存入候选记忆', 'ok');
@@ -1139,6 +1207,23 @@ async function act(name, el, ev) {
       break;
     }
     case 'new-task': openTaskModal(); break;
+    case 'templates': await openTemplatesModal(); break;
+    case 'template-new': openTemplateFormModal(); break;
+    case 'use-template': {
+      const tpl = (S.templates || []).find((x) => x.id === id);
+      if (tpl) openTaskModal('', { tpl: true, prefill: { title: tpl.title, spec_md: tpl.spec_md || '', acceptance: tpl.acceptance || [], verify_cmd: tpl.verify_cmd || '', role_id: tpl.role_id } });
+      break;
+    }
+    case 'del-template': {
+      if (!(await askConfirm('删除这个模板？已用它创建的任务不受影响。', { title: '删除模板', okLabel: '删除' }))) break;
+      try { await inv('delete_template', { id }); toast('模板已删除', 'ok'); await openTemplatesModal(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'task-as-template': {
+      const t = S.detail && S.detail.task && S.detail.task.id === id ? S.detail.task : (S.tasks || []).find((x) => x.id === id);
+      if (t) openSaveTemplateModal(t);
+      break;
+    }
     case 'edit-task': {
       const t = S.detail && S.detail.task && S.detail.task.id === id ? S.detail.task : (S.tasks || []).find((x) => x.id === id);
       if (t) openTaskModal('', { edit: t });

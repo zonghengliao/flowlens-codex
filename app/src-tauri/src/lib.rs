@@ -119,6 +119,26 @@ fn set_auto_approve_rules(state: State<Engine>, payload: Value) -> Result<Value,
 }
 
 #[tauri::command]
+fn list_templates(state: State<Engine>) -> Value {
+    state.templates()
+}
+
+#[tauri::command]
+fn add_template(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.add_template(&payload)
+}
+
+#[tauri::command]
+fn delete_template(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.delete_template(&s(&payload, "id"))
+}
+
+#[tauri::command]
+fn save_task_as_template(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.save_task_as_template(&payload)
+}
+
+#[tauri::command]
 fn export_task_md(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.export_task_md(&s(&payload, "task_id"))
 }
@@ -332,6 +352,10 @@ pub fn run() {
             backup_db,
             export_task_md,
             set_auto_approve_rules,
+            list_templates,
+            add_template,
+            delete_template,
+            save_task_as_template,
             list_approvals,
             list_memories,
             add_memory,
@@ -905,6 +929,120 @@ mod tests {
         let b = eng.backup_db().unwrap();
         let bp = std::path::PathBuf::from(b["path"].as_str().unwrap());
         assert!(bp.exists() && bp.metadata().unwrap().len() > 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn templates_crud_save_from_task_and_insights() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        // 建项目 + 任务（带验收与验证命令）
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let p = eng
+            .create_project(&json!({"name": "tplproj", "repo_path": repo.to_string_lossy()}))
+            .unwrap();
+        let pid = p["id"].as_str().unwrap().to_string();
+        let t = eng
+            .create_task(&json!({
+                "project_id": pid, "title": "跑全量回归", "role_id": "role-dev",
+                "spec_md": "跑 cargo test 并汇总失败单", "acceptance": ["单测全绿", "报告写出"],
+                "verify_cmd": "cargo test --lib"
+            }))
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+
+        // 新增模板：名称留空用标题截断；默认角色 role-dev
+        let r = eng
+            .add_template(&json!({"title": "回归自检", "acceptance": "构建通过\n\n单测全绿"}))
+            .unwrap();
+        assert_eq!(r["name"], "回归自检");
+        assert_eq!(r["updated"], false);
+        let tpls = eng.templates();
+        assert_eq!(tpls.as_array().unwrap().len(), 1);
+        assert_eq!(tpls[0]["role_id"], "role-dev");
+        assert_eq!(tpls[0]["acceptance"], json!(["构建通过", "单测全绿"]));
+        assert!(tpls[0]["role_name"].as_str().unwrap().contains("开发"));
+
+        // 同名覆盖：复用 id，updated=true
+        let r2 = eng
+            .add_template(
+                &json!({"name": "回归自检", "title": "回归自检 v2", "verify_cmd": "pnpm test"}),
+            )
+            .unwrap();
+        assert_eq!(r2["id"], r["id"]);
+        assert_eq!(r2["updated"], true);
+        let tpls = eng.templates();
+        assert_eq!(tpls.as_array().unwrap().len(), 1);
+        assert_eq!(tpls[0]["title"], "回归自检 v2");
+        assert_eq!(tpls[0]["verify_cmd"], "pnpm test");
+
+        // 校验：标题为空、角色不存在都要报错
+        assert!(eng.add_template(&json!({"title": "  "})).is_err());
+        assert!(eng
+            .add_template(&json!({"title": "x", "role_id": "role-nope"}))
+            .is_err());
+
+        // 从已有任务存为模板
+        let r3 = eng
+            .save_task_as_template(&json!({"task_id": tid, "name": "回归模板"}))
+            .unwrap();
+        assert_eq!(r3["updated"], false);
+        let tpls = eng.templates();
+        assert_eq!(tpls.as_array().unwrap().len(), 2);
+        let saved = tpls
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "回归模板")
+            .unwrap();
+        assert_eq!(saved["title"], "跑全量回归");
+        assert_eq!(saved["spec_md"], "跑 cargo test 并汇总失败单");
+        assert_eq!(saved["acceptance"], json!(["单测全绿", "报告写出"]));
+        assert_eq!(saved["verify_cmd"], "cargo test --lib");
+        assert!(eng
+            .save_task_as_template(&json!({"task_id": "nope"}))
+            .is_err());
+
+        // 删除后列表只剩 1 个；删不存在的报错
+        eng.delete_template(r3["id"].as_str().unwrap()).unwrap();
+        assert_eq!(eng.templates().as_array().unwrap().len(), 1);
+        assert!(eng.delete_template("tpl-nope").is_err());
+
+        // insights：跑一次 succeeded 的 run + 两条 verify 事件（1 过 1 挂）+ 1 条 self_fix
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,attempt,status,started_at,ended_at,tokens_in,tokens_out,tokens_cached) VALUES('run1',?1,1,'succeeded',100,160,1000,200,50)",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO task_events(task_id,kind,payload_json,at) VALUES(?1,'verify','{\"ok\":true}',1),(?1,'verify','{\"ok\":false}',2),(?1,'self_fix','{}',3)",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+        }
+        let ins = eng.insights();
+        assert_eq!(ins["runs_total"], 1);
+        assert_eq!(ins["runs_succeeded"], 1);
+        assert_eq!(ins["success_rate"], 100.0);
+        assert_eq!(ins["avg_duration_secs"], 60);
+        assert_eq!(ins["tokens_total"], 1200);
+        assert_eq!(ins["tokens_cached"], 50);
+        assert_eq!(ins["verify_total"], 2);
+        assert_eq!(ins["verify_ok"], 1);
+        assert_eq!(ins["verify_rate"], 50.0);
+        assert_eq!(ins["self_fix_rounds"], 1);
+        // bootstrap 也带 insights
+        let b = eng.bootstrap();
+        assert_eq!(b["insights"]["runs_total"], 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

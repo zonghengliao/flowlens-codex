@@ -135,6 +135,25 @@ fn main() {
             .export_task_md(&arg(&args, "--id").unwrap_or_default())
             .map_err(|e| format!("错误: {e}")),
         "backups" => Ok(eng.list_backups()),
+        "insights" => Ok(eng.insights()),
+        "template-list" => Ok(eng.templates()),
+        "template-add" => eng
+            .add_template(&json!({
+                "name": arg(&args, "--name").unwrap_or_default(),
+                "title": arg(&args, "--title").unwrap_or_default(),
+                "role_id": arg(&args, "--role").unwrap_or_default(),
+                "spec_md": arg(&args, "--spec").unwrap_or_default(),
+                "verify_cmd": arg(&args, "--verify").unwrap_or_default(),
+                "acceptance": arg(&args, "--acceptance").map(|v| v.split('|').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect::<Vec<_>>()).unwrap_or_default(),
+            }))
+            .map_err(|e| format!("错误: {e}")),
+        "template-from-task" => eng.save_task_as_template(&json!({
+            "task_id": arg(&args, "--task").unwrap_or_default(),
+            "name": arg(&args, "--name").unwrap_or_default(),
+        })).map_err(|e| format!("错误: {e}")),
+        "template-delete" => eng
+            .delete_template(&arg(&args, "--id").unwrap_or_default())
+            .map_err(|e| format!("错误: {e}")),
         "auto-approve-rules" => match arg(&args, "--rules") {
             Some(r) => eng
                 .set_auto_approve_rules(&json!({"rules": r.replace("\\n", "\n")}))

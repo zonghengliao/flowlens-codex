@@ -89,6 +89,10 @@ function invokeMap(cmd, p = {}) {
     case 'backup_db': return cli(['backup-db']);
     case 'export_task_md': return cli(['export-task', '--id', s(p.task_id)]);
     case 'set_auto_approve_rules': return cli(['auto-approve-rules', '--rules', String(p.rules || '')]);
+    case 'list_templates': return cli(['template-list']);
+    case 'add_template': return cli(['template-add', ...opt('--name', p.name), ...opt('--title', p.title), ...opt('--role', p.role_id), ...opt('--spec', p.spec_md), ...opt('--verify', p.verify_cmd), ...opt('--acceptance', (p.acceptance || []).join('|'))]);
+    case 'delete_template': return cli(['template-delete', '--id', s(p.id)]);
+    case 'save_task_as_template': return cli(['template-from-task', '--task', s(p.task_id), ...opt('--name', p.name)]);
     case 'approve_approval': return cli(['approve', '--approval', s(p.approval_id), '--decision', s(p.decision || 'accept')]);
     case 'list_approvals': return cli(['approvals', ...(p.pending_only ? ['--pending'] : [])]);
     case 'list_memories': return cli(['memories', ...opt('--project', p.project_id)]);
@@ -651,6 +655,77 @@ try {
   } else {
     report.push('设置 ✓');
   }
+
+  // 9b) 任务模板：看板 → 模板 → 新建 → 用此新建 → 抽屉存为模板 → 删除
+  await gotoPage('board');
+  await waitText('任务看板');
+  const tplBtn = page.locator('[data-act="templates"]').first();
+  if (!(await tplBtn.count())) throw new Error('看板缺少模板按钮');
+  await tplBtn.click();
+  await page.waitForSelector('.tpl-list', { timeout: 5000 });
+  await shot('12-templates');
+  await page.locator('[data-act="template-new"]').click();
+  await page.waitForSelector('form[data-form="template"]', { timeout: 5000 });
+  await page.locator('form[data-form="template"] input[name="name"]').fill('回归自检');
+  await page.locator('form[data-form="template"] input[name="title"]').fill('跑全量回归并汇总失败单');
+  await page.locator('form[data-form="template"] textarea[name="spec_md"]').fill('跑回归，把失败单列出来');
+  await page.locator('form[data-form="template"] textarea[name="acceptance"]').fill('单测全绿\n报告写出');
+  await page.locator('form[data-form="template"] input[name="verify_cmd"]').fill('cargo test --lib');
+  await page.locator('form[data-form="template"] button[type="submit"]').click();
+  await page.waitForSelector('.tpl-row', { timeout: 8000 });
+  await page.waitForTimeout(400);
+  const tpls = cli(['template-list']);
+  const tpl = tpls.find((x) => x.name === '回归自检');
+  if (!tpl) throw new Error('模板没保存成功');
+  if ((tpl.acceptance || []).length !== 2 || tpl.verify_cmd !== 'cargo test --lib') throw new Error('模板字段没存全: ' + JSON.stringify(tpl));
+  await shot('12-templates-filled');
+  await page.locator('.tpl-row [data-act="use-template"]').first().click();
+  await page.waitForSelector('form[data-form="task"]', { timeout: 5000 });
+  await page.waitForTimeout(300);
+  const tTitle = await page.locator('form[data-form="task"] input[name="title"]').inputValue();
+  const tVerify = await page.locator('form[data-form="task"] input[name="verify_cmd"]').inputValue();
+  if (tTitle !== '跑全量回归并汇总失败单' || tVerify !== 'cargo test --lib') throw new Error(`模板预填没生效: ${tTitle} / ${tVerify}`);
+  await shot('12-task-from-template');
+  await page.locator('form[data-form="task"] button[type="submit"]').click();
+  await page.waitForTimeout(900);
+  const proj0 = cli(['project-list'])[0];
+  const allTasks = cli(['task-list', '--project', proj0.id]);
+  const fromTpl = allTasks.find((x) => x.title === '跑全量回归并汇总失败单');
+  if (!fromTpl) throw new Error('用模板新建的任务没落库');
+  if ((fromTpl.acceptance || []).length !== 2) throw new Error('模板验收没带进新任务');
+  report.push('任务模板：新建/预填/建任务 ✓');
+  await page.locator('.tcard').filter({ hasText: '跑全量回归并汇总失败单' }).first().click();
+  await page.waitForTimeout(700);
+  const stBtn = page.locator('.drawer [data-act="task-as-template"]');
+  if (!(await stBtn.count())) throw new Error('抽屉里没有存为模板按钮');
+  await stBtn.first().click();
+  await page.waitForSelector('form[data-form="save-template"]', { timeout: 5000 });
+  await page.locator('form[data-form="save-template"] input[name="name"]').fill('抽屉存模板');
+  await page.locator('form[data-form="save-template"] button[type="submit"]').click();
+  await page.waitForTimeout(800);
+  const tpls2 = cli(['template-list']);
+  if (!tpls2.find((x) => x.name === '抽屉存模板')) throw new Error('任务存为模板没落库');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  await page.locator('[data-act="templates"]').first().click();
+  await page.waitForSelector('.tpl-row', { timeout: 5000 });
+  await page.locator('.tpl-row').filter({ hasText: '抽屉存模板' }).locator('[data-act="del-template"]').click();
+  await page.waitForSelector('[data-act="confirm-yes"]', { timeout: 3000 });
+  await page.locator('[data-act="confirm-yes"]').click();
+  await page.waitForTimeout(700);
+  const tpls3 = cli(['template-list']);
+  if (tpls3.find((x) => x.name === '抽屉存模板')) throw new Error('删除模板没生效');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  report.push('任务模板：存为模板/删除 ✓');
+
+  // 9c) 总览执行洞察卡
+  await gotoPage('overview');
+  await page.waitForTimeout(600);
+  const insInd = await page.locator('.insight-card .ins-item').count();
+  if (insInd !== 5) throw new Error('总览执行洞察卡缺失：' + insInd);
+  await shot('12-overview-insights');
+  report.push('执行洞察卡 ✓');
 
   // 10) 新建任务弹窗（打开看结构）
   await gotoPage('board');

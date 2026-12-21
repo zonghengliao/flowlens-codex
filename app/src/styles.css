@@ -826,3 +826,19 @@ details .prose { margin-top: 8px; background: var(--well); border-radius: 14px; 
 .bk-list { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
 .bk-row { display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--fg-2); }
 .bk-row .mono { font-family: var(--mono); font-size: 11.5px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 执行洞察卡 */
+.insight-card { padding: 16px 18px 18px; }
+.ins-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.ins-item { border-radius: 14px; padding: 11px 13px; background: color-mix(in srgb, var(--ink) 4%, transparent); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ins-item b { font-size: 21px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.15; color: var(--ink); font-variant-numeric: tabular-nums; }
+.ins-item span { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 980px) { .ins-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* 任务模板 */
+.tpl-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 4px; max-height: 46vh; overflow: auto; }
+.tpl-row { display: flex; align-items: center; gap: 12px; padding: 11px 13px; border-radius: 14px; background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.tpl-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.tpl-name { font-size: 12px; font-weight: 650; color: var(--ink); }
+.tpl-title { font-size: 12.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tpl-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.tpl-acts { display: flex; gap: 6px; flex: none; }

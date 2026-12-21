@@ -367,6 +367,7 @@ impl Engine {
         let db_path = db::data_dir().join("flowlens-codex.db");
         let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
         drop(c);
+        let insights = self.insights();
         // 与派发走同一套解析（设置 > 环境变量 > 自动找），否则界面会误报「codex 不可用」
         let codex_bin = self.codex_bin();
         json!({
@@ -376,6 +377,7 @@ impl Engine {
             "codex_version": codex_version_for(&codex_bin), "wip_limit": WIP_LIMIT,
             "auto_dispatch": self.auto_dispatch(),
             "backups": self.list_backups(),
+            "insights": insights,
         })
     }
 
@@ -866,6 +868,208 @@ impl Engine {
             json!({"path": path.to_string_lossy()}),
         );
         Ok(json!({"path": path.to_string_lossy(), "size": size, "kept": olds.len() + 1}))
+    }
+
+    /// 执行质量洞察：从运行、验证、自修、审批记录汇总
+    pub fn insights(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let q1 = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
+        let runs_total = q1("SELECT COUNT(*) FROM task_runs");
+        let runs_succeeded = q1("SELECT COUNT(*) FROM task_runs WHERE status='succeeded'");
+        let runs_failed = q1("SELECT COUNT(*) FROM task_runs WHERE status='failed'");
+        let runs_interrupted = q1("SELECT COUNT(*) FROM task_runs WHERE status='interrupted'");
+        let avg: f64 = c
+            .query_row(
+                "SELECT COALESCE(AVG(ended_at-started_at),0) FROM task_runs WHERE ended_at IS NOT NULL AND started_at IS NOT NULL AND ended_at>started_at",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0.0);
+        let tokens_total = q1("SELECT COALESCE(SUM(tokens_in+tokens_out),0) FROM task_runs");
+        let tokens_cached = q1("SELECT COALESCE(SUM(tokens_cached),0) FROM task_runs");
+        let mut verify_total = 0i64;
+        let mut verify_ok = 0i64;
+        if let Ok(mut st) = c.prepare("SELECT payload_json FROM task_events WHERE kind='verify'") {
+            if let Ok(rows) = st.query_map([], |r| Ok(db::row_str(r, 0))) {
+                for s in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                        verify_total += 1;
+                        if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            verify_ok += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let self_fix_rounds = q1("SELECT COUNT(*) FROM task_events WHERE kind='self_fix'");
+        let blocked =
+            q1("SELECT COUNT(*) FROM tasks WHERE status='blocked' AND deleted_at IS NULL");
+        let approvals_auto = q1("SELECT COUNT(*) FROM approvals WHERE decided_by='auto'");
+        let approvals_human = q1("SELECT COUNT(*) FROM approvals WHERE decided_by='human'");
+        let tasks_done =
+            q1("SELECT COUNT(*) FROM tasks WHERE status='done' AND deleted_at IS NULL");
+        let pct = |n: i64, d: i64| -> f64 {
+            if d > 0 {
+                ((n as f64) * 1000.0 / d as f64).round() / 10.0
+            } else {
+                0.0
+            }
+        };
+        json!({
+            "runs_total": runs_total, "runs_succeeded": runs_succeeded, "runs_failed": runs_failed,
+            "runs_interrupted": runs_interrupted, "success_rate": pct(runs_succeeded, runs_total),
+            "avg_duration_secs": avg.round() as i64,
+            "tokens_total": tokens_total, "tokens_cached": tokens_cached,
+            "verify_total": verify_total, "verify_ok": verify_ok, "verify_rate": pct(verify_ok, verify_total),
+            "self_fix_rounds": self_fix_rounds, "blocked": blocked,
+            "approvals_auto": approvals_auto, "approvals_human": approvals_human,
+            "tasks_done": tasks_done,
+        })
+    }
+
+    /// 任务模板列表（最近更新在前）
+    pub fn templates(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT t.id,t.name,t.title,t.role_id,COALESCE(r.name,''),t.spec_md,t.acceptance_json,t.verify_cmd,t.created_at,t.updated_at FROM task_templates t LEFT JOIN roles r ON r.id=t.role_id ORDER BY COALESCE(t.updated_at,t.created_at) DESC") {
+            if let Ok(rows) = st.query_map([], |r| Ok(json!({
+                "id": db::row_str(r,0), "name": db::row_str(r,1), "title": db::row_str(r,2),
+                "role_id": db::row_str(r,3), "role_name": db::row_str(r,4),
+                "spec_md": db::row_str(r,5), "acceptance": db::row_json(r,6, json!([])),
+                "verify_cmd": r.get::<_, Option<String>>(7).ok().flatten(),
+                "created_at": r.get::<_, i64>(8).unwrap_or(0), "updated_at": r.get::<_, Option<i64>>(9).ok().flatten(),
+            }))) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    /// 新增模板；同名视为覆盖更新
+    pub fn add_template(&self, p: &Value) -> Result<Value, String> {
+        let g = |k: &str| {
+            p.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let title = g("title");
+        if title.is_empty() {
+            return Err("模板标题不能为空".into());
+        }
+        let mut name = g("name");
+        if name.is_empty() {
+            name = title.chars().take(24).collect();
+        }
+        if name.chars().count() > 60 {
+            return Err("模板名称过长（最多 60 字）".into());
+        }
+        let role_id = {
+            let r = g("role_id");
+            if r.is_empty() {
+                "role-dev".to_string()
+            } else {
+                r
+            }
+        };
+        let spec_md = g("spec_md");
+        let verify_cmd = g("verify_cmd");
+        let acceptance: Vec<String> = match p.get("acceptance") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            Some(Value::String(t)) => t
+                .lines()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let c = self.db.lock().unwrap();
+        let role_ok: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM roles WHERE id=?1",
+                params![role_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if role_ok == 0 {
+            return Err(format!("角色不存在：{role_id}"));
+        }
+        let existing: Option<String> = c
+            .query_row(
+                "SELECT id FROM task_templates WHERE name=?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .ok();
+        let (id, updated) = match existing {
+            Some(id) => {
+                c.execute("UPDATE task_templates SET title=?2, role_id=?3, spec_md=?4, acceptance_json=?5, verify_cmd=?6, updated_at=?7 WHERE id=?1",
+                    params![id, title, role_id, spec_md, json!(acceptance).to_string(), if verify_cmd.is_empty() { None } else { Some(verify_cmd.clone()) }, now()]).map_err(|e| e.to_string())?;
+                (id, true)
+            }
+            None => {
+                let id = new_id("tpl");
+                c.execute("INSERT INTO task_templates(id,name,title,role_id,spec_md,acceptance_json,verify_cmd,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+                    params![id, name, title, role_id, spec_md, json!(acceptance).to_string(), if verify_cmd.is_empty() { None } else { Some(verify_cmd.clone()) }, now()]).map_err(|e| e.to_string())?;
+                (id, false)
+            }
+        };
+        db::audit(
+            &c,
+            "human",
+            if updated {
+                "template_update"
+            } else {
+                "template_add"
+            },
+            &id,
+            json!({"name": name, "title": title}),
+        );
+        Ok(json!({"id": id, "name": name, "updated": updated}))
+    }
+
+    pub fn delete_template(&self, id: &str) -> Result<Value, String> {
+        let c = self.db.lock().unwrap();
+        let n = c
+            .execute("DELETE FROM task_templates WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("模板不存在".into());
+        }
+        db::audit(&c, "human", "template_delete", id, json!({}));
+        Ok(json!({"ok": true}))
+    }
+
+    /// 把现有任务存为模板
+    pub fn save_task_as_template(&self, p: &Value) -> Result<Value, String> {
+        let task_id = p
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if task_id.is_empty() {
+            return Err("缺少任务 id".into());
+        }
+        let payload = {
+            let c = self.db.lock().unwrap();
+            let row = c.query_row("SELECT title,role_id,spec_md,acceptance_json,verify_cmd FROM tasks WHERE id=?1 AND deleted_at IS NULL", params![task_id], |r| Ok((
+                db::row_str(r,0), db::row_str(r,1), db::row_str(r,2), db::row_json(r,3, json!([])), r.get::<_, Option<String>>(4).ok().flatten().unwrap_or_default(),
+            ))).map_err(|_| "任务不存在".to_string())?;
+            json!({"title": row.0, "role_id": row.1, "spec_md": row.2, "acceptance": row.3, "verify_cmd": row.4})
+        };
+        let mut payload = payload;
+        if let Some(n) = p.get("name").and_then(|v| v.as_str()) {
+            if !n.trim().is_empty() {
+                payload["name"] = json!(n.trim());
+            }
+        }
+        self.add_template(&payload)
     }
 
     /// 审批自动放行规则（每行一条命令前缀）
