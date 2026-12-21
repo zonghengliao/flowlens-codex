@@ -29,23 +29,23 @@
   --line-strong: rgba(136, 146, 166, 0.38);
   --hairline: rgba(255, 255, 255, 0.72);
 
-  --sh-out: 16px 16px 36px rgba(156, 164, 180, 0.5), -12px -12px 28px rgba(255, 255, 255, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.8);
-  --sh-hover: 20px 20px 44px rgba(148, 157, 175, 0.56), -14px -14px 32px rgba(255, 255, 255, 0.97), inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  --sh-sm: 7px 7px 16px rgba(156, 164, 180, 0.46), -5px -5px 12px rgba(255, 255, 255, 0.96), inset 0 1px 0 rgba(255, 255, 255, 0.7);
-  --sh-sm-hover: 10px 10px 22px rgba(148, 157, 175, 0.52), -6px -6px 14px rgba(255, 255, 255, 0.98), inset 0 1px 0 rgba(255, 255, 255, 0.8);
-  --sh-xs: 3px 3px 8px rgba(156, 164, 180, 0.42), -2px -2px 6px rgba(255, 255, 255, 0.92);
+  --sh-out: 8px 10px 22px rgba(156, 164, 180, 0.32), -6px -7px 16px rgba(255, 255, 255, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --sh-hover: 10px 12px 26px rgba(148, 157, 175, 0.38), -7px -8px 18px rgba(255, 255, 255, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --sh-sm: 4px 4px 10px rgba(156, 164, 180, 0.32), -3px -3px 8px rgba(255, 255, 255, 0.84), inset 0 1px 0 rgba(255, 255, 255, 0.66);
+  --sh-sm-hover: 6px 6px 14px rgba(148, 157, 175, 0.38), -4px -4px 10px rgba(255, 255, 255, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --sh-xs: 2px 2px 5px rgba(156, 164, 180, 0.3), -1px -1px 4px rgba(255, 255, 255, 0.8);
   --sh-in: inset 3px 3px 8px rgba(154, 163, 180, 0.3), inset -2px -2px 6px rgba(255, 255, 255, 0.7);
   --sh-in-sm: inset 1px 1px 4px rgba(154, 163, 180, 0.28), inset -1px -1px 3px rgba(255, 255, 255, 0.66);
-  --sh-big: 0 40px 90px rgba(85, 96, 118, 0.32), 0 12px 30px rgba(85, 96, 118, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --sh-big: 0 24px 56px rgba(85, 96, 118, 0.22), 0 6px 18px rgba(85, 96, 118, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.75);
 
   --btn-grad: linear-gradient(160deg, #FAFBFC 0%, #E8EAEF 100%);
   --btn-fg: #23262C;
   --pri-bg: linear-gradient(160deg, #2B2E35 0%, #15171B 100%);
   --pri-fg: #F6F7F9;
-  --pri-sh: 12px 12px 26px rgba(120, 128, 146, 0.5), -6px -6px 16px rgba(255, 255, 255, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  --pri-sh-hover: 16px 16px 32px rgba(110, 118, 138, 0.56), -8px -8px 18px rgba(255, 255, 255, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  --pri-sh: 6px 7px 16px rgba(120, 128, 146, 0.36), -3px -4px 10px rgba(255, 255, 255, 0.66), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --pri-sh-hover: 8px 9px 20px rgba(110, 118, 138, 0.42), -4px -5px 12px rgba(255, 255, 255, 0.74), inset 0 1px 0 rgba(255, 255, 255, 0.2);
   --nav-on-bg: linear-gradient(160deg, #FAFBFD 0%, #E8EAEF 100%);
-  --nav-on-sh: 5px 5px 12px rgba(156, 164, 180, 0.46), -4px -4px 10px rgba(255, 255, 255, 0.96), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --nav-on-sh: 3px 3px 8px rgba(156, 164, 180, 0.3), -2px -3px 7px rgba(255, 255, 255, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.7);
 
   --accent: #5C6FC4;
   --accent-2: #7E8DE0;
@@ -106,23 +106,23 @@
   --line-strong: rgba(255, 255, 255, 0.16);
   --hairline: rgba(255, 255, 255, 0.07);
 
-  --sh-out: 18px 18px 42px rgba(0, 0, 0, 0.55), -6px -6px 20px rgba(255, 255, 255, 0.028), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --sh-hover: 22px 22px 50px rgba(0, 0, 0, 0.66), -6px -6px 22px rgba(255, 255, 255, 0.035), inset 0 1px 0 rgba(255, 255, 255, 0.09);
-  --sh-sm: 6px 6px 16px rgba(0, 0, 0, 0.5), -3px -3px 10px rgba(255, 255, 255, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --sh-sm-hover: 9px 9px 22px rgba(0, 0, 0, 0.58), -4px -4px 12px rgba(255, 255, 255, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --sh-xs: 3px 3px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --sh-out: 9px 11px 24px rgba(0, 0, 0, 0.38), -4px -5px 14px rgba(255, 255, 255, 0.022), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --sh-hover: 11px 13px 28px rgba(0, 0, 0, 0.46), -4px -5px 16px rgba(255, 255, 255, 0.028), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --sh-sm: 4px 4px 10px rgba(0, 0, 0, 0.36), -2px -2px 7px rgba(255, 255, 255, 0.022), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --sh-sm-hover: 5px 5px 14px rgba(0, 0, 0, 0.42), -3px -3px 8px rgba(255, 255, 255, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --sh-xs: 2px 2px 5px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --sh-in: inset 3px 3px 8px rgba(0, 0, 0, 0.36), inset -2px -2px 6px rgba(255, 255, 255, 0.024);
   --sh-in-sm: inset 1px 1px 4px rgba(0, 0, 0, 0.3), inset -1px -1px 3px rgba(255, 255, 255, 0.02);
-  --sh-big: 0 44px 100px rgba(0, 0, 0, 0.7), 0 10px 30px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --sh-big: 0 24px 60px rgba(0, 0, 0, 0.5), 0 6px 18px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
   --btn-grad: linear-gradient(160deg, #282C34 0%, #1A1D23 100%);
   --btn-fg: #E6E9EF;
   --pri-bg: linear-gradient(160deg, #F5F6FA 0%, #D8DDE7 100%);
   --pri-fg: #14161A;
-  --pri-sh: 12px 12px 28px rgba(0, 0, 0, 0.56), 0 0 24px rgba(132, 152, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.75);
-  --pri-sh-hover: 15px 15px 34px rgba(0, 0, 0, 0.62), 0 0 30px rgba(132, 152, 255, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --pri-sh: 6px 7px 16px rgba(0, 0, 0, 0.4), 0 0 18px rgba(132, 152, 255, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --pri-sh-hover: 8px 9px 20px rgba(0, 0, 0, 0.46), 0 0 22px rgba(132, 152, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.82);
   --nav-on-bg: linear-gradient(160deg, #2C313A 0%, #1F232A 100%);
-  --nav-on-sh: 5px 5px 14px rgba(0, 0, 0, 0.52), -3px -3px 10px rgba(255, 255, 255, 0.035), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --nav-on-sh: 3px 3px 8px rgba(0, 0, 0, 0.36), -2px -2px 7px rgba(255, 255, 255, 0.026), inset 0 1px 0 rgba(255, 255, 255, 0.07);
 
   --accent: #8E9BFF;
   --accent-2: #AAB5FF;
