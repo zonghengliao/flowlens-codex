@@ -559,6 +559,33 @@ mod tests {
     }
 
     #[test]
+    fn dependency_unlocks_ready_on_done() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = std::env::current_dir().unwrap().to_string_lossy().to_string();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute("INSERT INTO projects(id,name,repo_path,default_branch,created_at,updated_at) VALUES('p1','proj',?,'main',1,1)", rusqlite::params![repo]).unwrap();
+        }
+        let a = eng.create_task(&json!({"project_id":"p1","title":"A"})).unwrap();
+        let aid = a["id"].as_str().unwrap().to_string();
+        let b = eng.create_task(&json!({"project_id":"p1","title":"B","depends_on":[aid]})).unwrap();
+        let bid = b["id"].as_str().unwrap().to_string();
+        assert_eq!(eng.task_detail(&bid).unwrap()["task"]["status"], "todo");
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute("UPDATE tasks SET status='review' WHERE id=?", rusqlite::params![aid]).unwrap();
+        }
+        eng.review_task_force(&aid, true, "ok", true).unwrap();
+        let bdet = eng.task_detail(&bid).unwrap();
+        assert_eq!(bdet["task"]["status"], "ready");
+        assert_eq!(bdet["dependencies"].as_array().unwrap().len(), 1);
+        let adet = eng.task_detail(&aid).unwrap();
+        assert_eq!(adet["dependents"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn memory_lifecycle_candidate_to_active() {
         let _g = serial();
         let (eng, dir) = mem_engine();

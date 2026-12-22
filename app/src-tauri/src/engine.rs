@@ -752,6 +752,7 @@ impl Engine {
                 p.get("sort").and_then(|v| v.as_i64()).unwrap_or(0),
                 now(), now()],
         ).map_err(|e| format!("创建任务失败: {e}"))?;
+        save_deps(&c, &id, p.get("depends_on"));
         db::event(
             &c,
             Some(&id),
@@ -862,6 +863,9 @@ impl Engine {
             params![title, spec, acceptance, verify, role, p.get("budget_tokens").and_then(|v| v.as_i64()), now(), id],
         )
         .map_err(|e| format!("保存失败: {e}"))?;
+        if p.get("depends_on").is_some() {
+            save_deps(&c, id, p.get("depends_on"));
+        }
         db::event(
             &c,
             Some(id),
@@ -2778,6 +2782,7 @@ impl Engine {
                 ev,
             );
             create_review_memory(&c, task_id, true, note);
+            unlock_dependents(&c, task_id);
         } else if note.trim().is_empty() {
             return Err("打回必须写原因".into());
         } else {
@@ -2796,6 +2801,11 @@ impl Engine {
             );
             db::audit(&c, "human", "task_reject", task_id, json!({"note": note}));
             create_review_memory(&c, task_id, false, note);
+        }
+        let need_dispatch = c.query_row("SELECT project_id FROM tasks WHERE id=?", params![task_id], |r| r.get::<_, String>(0)).ok();
+        drop(c);
+        if let Some(pid) = need_dispatch {
+            self.maybe_auto_dispatch(&pid);
         }
         Ok(())
     }
@@ -2828,11 +2838,16 @@ impl Engine {
                 .map_err(|e| e.to_string())?;
             it.flatten().collect()
         };
+        let mut cancelled = vec![task_id.to_string()];
         for ch in children {
             let _ = c.execute(
                 "UPDATE tasks SET status='cancelled', updated_at=? WHERE id=?",
                 params![now(), ch],
             );
+            cancelled.push(ch);
+        }
+        for cid in &cancelled {
+            unlock_dependents(&c, cid);
         }
         db::event(&c, Some(task_id), None, "cancelled", "human", json!({}));
         db::audit(&c, "human", "task_cancel", task_id, json!({}));
@@ -3186,8 +3201,18 @@ impl Engine {
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let dependencies: Vec<Value> = {
+            let mut st = c.prepare("SELECT t.id,t.title,t.status FROM task_links l JOIN tasks t ON t.id=l.child_id WHERE l.parent_id=? AND l.kind='depends' AND t.deleted_at IS NULL ORDER BY t.created_at").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
+        let dependents: Vec<Value> = {
+            let mut st = c.prepare("SELECT t.id,t.title,t.status FROM task_links l JOIN tasks t ON t.id=l.parent_id WHERE l.child_id=? AND l.kind='depends' AND t.deleted_at IS NULL ORDER BY t.created_at").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
         Ok(
-            json!({"task": task, "runs": runs, "events": events, "events_total": events_total, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children, "artifacts": artifacts}),
+            json!({"task": task, "runs": runs, "events": events, "events_total": events_total, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children, "artifacts": artifacts, "dependencies": dependencies, "dependents": dependents}),
         )
     }
 
@@ -3503,6 +3528,56 @@ fn decay_score(conf: f64, use_count: i64, last_used: i64) -> f64 {
     let days = ((now() - last_used).max(0) as f64) / 86400.0;
     let base = conf * (0.6 + 0.4 * (use_count.min(10) as f64) / 10.0) * (-days / 120.0).exp();
     (base * 1000.0).round() / 1000.0
+}
+
+/// C1：保存任务的依赖边（depends_on：前置任务 id 列表）。只接受同项目、未删除、非自身的任务
+fn save_deps(c: &Connection, task_id: &str, deps: Option<&Value>) {
+    let Some(arr) = deps.and_then(|v| v.as_array()) else { return };
+    let _ = c.execute("DELETE FROM task_links WHERE parent_id=? AND kind='depends'", params![task_id]);
+    let project_id: String = c.query_row("SELECT project_id FROM tasks WHERE id=?", params![task_id], |r| r.get(0)).unwrap_or_default();
+    for item in arr {
+        let Some(dep) = item.as_str() else { continue };
+        if dep == task_id || dep.is_empty() { continue; }
+        let ok: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE id=? AND project_id=? AND deleted_at IS NULL", params![dep, project_id], |r| r.get(0)).unwrap_or(0);
+        if ok == 0 { continue; }
+        // 防止环：如果 dep 已经（直接或间接）依赖 task_id 则跳过
+        let mut cur = vec![dep.to_string()];
+        let mut seen: Vec<String> = Vec::new();
+        let mut cyclic = false;
+        while let Some(x) = cur.pop() {
+            if x == task_id { cyclic = true; break; }
+            if seen.contains(&x) { continue; }
+            seen.push(x.clone());
+            if let Ok(mut st) = c.prepare("SELECT child_id FROM task_links WHERE parent_id=? AND kind='depends'") {
+                if let Ok(it) = st.query_map(params![x], |r| r.get::<_, String>(0)) {
+                    for y in it.flatten() { cur.push(y); }
+                }
+            }
+        }
+        if cyclic { continue; }
+        let _ = c.execute("INSERT OR IGNORE INTO task_links(parent_id,child_id,kind) VALUES(?,?,'depends')", params![task_id, dep]);
+    }
+}
+
+/// C1：某任务完成/取消后，检查依赖它的任务；前置全部为 done/cancelled 时，todo → ready
+fn unlock_dependents(c: &Connection, finished_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let dependents: Vec<String> = c
+        .prepare("SELECT parent_id FROM task_links WHERE child_id=? AND kind='depends'")
+        .and_then(|mut st| st.query_map(params![finished_id], |r| r.get(0)).map(|it| it.flatten().collect()))
+        .unwrap_or_default();
+    for dep_task in dependents {
+        let pending: i64 = c
+            .query_row("SELECT COUNT(*) FROM task_links l JOIN tasks d ON d.id=l.child_id WHERE l.parent_id=? AND l.kind='depends' AND d.deleted_at IS NULL AND d.status NOT IN ('done','cancelled')", params![dep_task], |r| r.get(0))
+            .unwrap_or(0);
+        if pending > 0 { continue; }
+        let changed = c.execute("UPDATE tasks SET status='ready', blocker_reason=NULL, updated_at=? WHERE id=? AND status='todo' AND deleted_at IS NULL", params![now(), dep_task]).unwrap_or(0);
+        if changed > 0 {
+            db::event(c, Some(&dep_task), None, "dependencies_unlocked", "system", json!({"unlocked_by": finished_id}));
+            out.push(dep_task);
+        }
+    }
+    out
 }
 
 fn get_setting_raw(c: &Connection, key: &str) -> Option<String> {
