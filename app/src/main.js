@@ -452,7 +452,7 @@ function overviewAlerts() {
 
 function milestoneCard() {
   const ms = S.milestones || [];
-  if (!ms.length) return '';
+  if (!ms.length) return `<div class="glass ms-card ms-empty"><div class="ms-top"><b>里程碑</b><span class="ms-meta">还没有里程碑，用它把任务归成一段交付目标</span><button class="btn ghost sm" data-act="new-milestone">新建里程碑</button></div></div>`;
   return `<div class="glass ms-card"><div class="card-head"><div class="card-title"><span class="dot"></span>里程碑</div><div class="card-tools"><button class="btn ghost sm" data-act="new-milestone">新建里程碑</button></div></div>
     ${ms.map((m) => `<div class="ms-row"><div class="ms-top"><b>${esc(m.title)}</b>${m.due_at ? `<span class="chip">${esc(new Date(m.due_at * 1000).toLocaleDateString('zh-CN'))}</span>` : ''}<span class="ms-meta">${m.task_done}/${m.task_total} 完成${m.task_blocked ? ` · ${m.task_blocked} 阻塞` : ''}</span><span class="ms-pct">${m.progress_pct}%</span><button class="btn ghost sm danger-text" data-act="del-milestone" data-id="${esc(m.id)}">删除</button></div><div class="ms-bar"><i style="width:${m.progress_pct}%"></i></div></div>`).join('')}</div>`;
 }
@@ -595,10 +595,10 @@ function renderOverview() {
     <div class="ov-hero">${heroCard}${donutCard}${weekBarsHtml(S.activity)}</div>
     ${statsHtml}
     ${overviewAlerts()}
-  ${fpCard}
-    ${milestoneCard()}
-    ${insightCard}
-    <div class="ov-grid">${runCard}${actCard}</div>
+    <div class="ov-main">
+      <div class="ov-col">${runCard}${fpCard}${milestoneCard()}</div>
+      <div class="ov-col">${actCard}${insightCard}</div>
+    </div>
   </div>`;
 }
 

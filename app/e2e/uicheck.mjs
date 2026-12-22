@@ -852,11 +852,17 @@ try {
   const insInd = await page.locator('.insight-card .ins-item').count();
   if (insInd !== 5) throw new Error('总览执行洞察卡缺失：' + insInd);
   const gapInfo = await page.evaluate(() => {
-    const a = document.querySelector('.insight-card').getBoundingClientRect();
-    const b = document.querySelector('.ov-grid').getBoundingClientRect();
-    return { gap: Math.round(b.top - a.bottom) };
+    const gaps = [];
+    for (const col of document.querySelectorAll('.ov-main .ov-col')) {
+      const cards = [...col.children].map((e) => e.getBoundingClientRect());
+      for (let i = 1; i < cards.length; i++) gaps.push(Math.round(cards[i].top - cards[i - 1].bottom));
+    }
+    const cols = [...document.querySelectorAll('.ov-main .ov-col')].map((e) => e.getBoundingClientRect());
+    const hgap = cols.length > 1 ? Math.round(cols[1].left - cols[0].right) : 16;
+    return { gaps, hgap };
   });
-  if (gapInfo.gap < 12) throw new Error('执行洞察卡与下方卡片间距过小：' + gapInfo.gap + 'px');
+  if (gapInfo.gaps.some((g) => g < 12)) throw new Error('指挥中心卡片纵向间距过小：' + gapInfo.gaps.join(','));
+  if (gapInfo.hgap < 12) throw new Error('指挥中心两列间距过小：' + gapInfo.hgap + 'px');
   await shot('12-overview-insights');
   report.push('执行洞察卡 ✓');
 
