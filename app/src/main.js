@@ -444,8 +444,8 @@ function overviewAlerts() {
   const list = (S.alertsData && S.alertsData.alerts) || [];
   if (!list.length) return '';
   const label = { stuck: '疑似卡死', blocked_timeout: '阻塞超时', approval_timeout: '审批超时' };
-  return `<div class="glass" style="margin-bottom:16px;border-color:rgba(224,106,106,.45)"><div class="card-head"><div class="card-title"><span class="dot" style="background:#e06a6a"></span>需要处理 <span class="chip red">${list.length}</span></div></div>
-    ${list.map((a) => `<div class="alert red" style="margin-bottom:6px;display:flex;align-items:center;gap:8px"><span>${label[a.type] || a.type}：${esc(a.title || a.task_id)}（${a.minutes} 分钟）</span><span class="grow"></span><button class="btn ghost sm" data-act="ack-alert" data-key="${esc(a.key || '')}">忽略</button><button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">查看</button></div>`).join('')}</div>`;
+  return `<div class="glass need-card"><div class="card-head"><div class="card-title"><span class="dot warn"></span>需要处理 <span class="chip red">${list.length}</span></div></div>
+    ${list.map((a) => `<div class="need-row"><span class="need-ico">!</span><div class="need-main"><div class="need-title">${esc(a.title || a.task_id)}</div><div class="need-sub">${label[a.type] || a.type} · 已持续 ${a.minutes} 分钟</div></div><div class="need-acts"><button class="btn ghost sm" data-act="ack-alert" data-key="${esc(a.key || '')}">忽略</button><button class="btn sm" data-act="open-task" data-id="${esc(a.task_id)}">查看</button></div></div>`).join('')}</div>`;
 }
 
 function fingerprintCard() {
