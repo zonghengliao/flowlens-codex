@@ -1855,6 +1855,7 @@ mod tests {
         let ma = models.iter().find(|m| m["model"] == "model-a").unwrap();
         assert_eq!(ma["tokens"]["in"], 1000);
         assert_eq!(ma["avg_duration_secs"], 60);
+        assert_eq!(ma["eta_secs"], 60);
         let roles = perf["by_role"].as_array().unwrap();
         assert_eq!(roles[0]["name"], "开发工程师");
         assert_eq!(roles[0]["self_fix"], 1);

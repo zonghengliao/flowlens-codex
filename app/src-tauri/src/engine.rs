@@ -7061,6 +7061,15 @@ pub fn performance_of(c: &Connection) -> Value {
                 }),
             );
             m.insert("self_fix".into(), json!(self.self_fix));
+            // ETA 预估：无历史数据为 0（界面显示 —），有数据取该维度平均耗时
+            m.insert(
+                "eta_secs".into(),
+                json!(if self.dur_n > 0 {
+                    (self.dur_sum / self.dur_n as f64).round() as i64
+                } else {
+                    0
+                }),
+            );
             Value::Object(m)
         }
     }
