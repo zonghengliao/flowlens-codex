@@ -155,6 +155,7 @@ node e2e/uicheck.mjs --data /tmp/flc-ui/data --out /tmp/flc-ui/shots --seed --re
 ## 文档
 
 - [`00-产品与架构设计.md`](00-产品与架构设计.md) — 问题清单、产品定义、架构、数据模型、里程碑（705 行）
+- [`01-演进路线.md`](01-演进路线.md) — 2026-12-22 整合版路线：现状基线、阶段 A–D（信任 / 知识 / 自主 / 规模）与每批验收
 - [`SECURITY.md`](SECURITY.md) — 数据落地位置与凭据口径
 
 ## 许可
