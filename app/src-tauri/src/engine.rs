@@ -6170,6 +6170,44 @@ impl Engine {
     }
 
     /// 设置界面需要的全部信息：数据/配置/程序路径、生效值、来源
+    /// 检查 GitHub Releases 是否有新版本（系统 curl，无新依赖；无 release 时返回空 latest）
+    pub fn check_update(&self) -> Value {
+        let cur = env!("CARGO_PKG_VERSION");
+        let out = std::process::Command::new("curl")
+            .args([
+                "-s",
+                "-m",
+                "8",
+                "-H",
+                "User-Agent: flowlens-codex",
+                "https://api.github.com/repos/zonghengliao/flowlens-codex/releases/latest",
+            ])
+            .output();
+        match out {
+            Ok(o) => {
+                let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+                let tag = v
+                    .get("tag_name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('v')
+                    .to_string();
+                let newer = semver_gt(&tag, cur);
+                let mut r = json!({
+                    "current": cur,
+                    "latest": tag,
+                    "newer": newer,
+                    "url": v.get("html_url").and_then(|x| x.as_str()).unwrap_or(""),
+                });
+                if tag.is_empty() {
+                    r["note"] = json!("仓库还没发布过 Release，目前以源码 main 为准");
+                }
+                r
+            }
+            Err(e) => json!({"current": cur, "latest": "", "newer": false, "error": e.to_string()}),
+        }
+    }
+
     /// 开机自启状态（macOS：~/Library/LaunchAgents/dev.laoliu.flowlens-codex.plist）
     pub fn autostart_status(&self) -> Value {
         #[cfg(target_os = "macos")]
@@ -7405,4 +7443,34 @@ fn autostart_plist_path() -> Option<PathBuf> {
     std::env::var("HOME")
         .ok()
         .map(|h| PathBuf::from(h).join("Library/LaunchAgents/dev.laoliu.flowlens-codex.plist"))
+}
+
+fn semver_gt(a: &str, b: &str) -> bool {
+    if a.is_empty() {
+        return false;
+    }
+    let pa: Vec<u64> = a.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+    let pb: Vec<u64> = b.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let x = pa.get(i).copied().unwrap_or(0);
+        let y = pb.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod semver_tests {
+    use super::semver_gt;
+
+    #[test]
+    fn semver_compare() {
+        assert!(semver_gt("0.2.0", "0.1.0"));
+        assert!(semver_gt("0.1.10", "0.1.9"));
+        assert!(!semver_gt("0.1.0", "0.1.0"));
+        assert!(!semver_gt("", "0.1.0"));
+        assert!(!semver_gt("0.1.0", "0.1"));
+    }
 }

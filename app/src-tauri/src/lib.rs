@@ -433,6 +433,11 @@ fn settings_info(state: State<Engine>) -> Value {
 }
 
 #[tauri::command]
+fn check_update(state: State<Engine>) -> Value {
+    state.check_update()
+}
+
+#[tauri::command]
 fn set_autostart(state: State<Engine>, on: bool) -> Result<Value, String> {
     state.set_autostart(on)
 }
@@ -529,6 +534,35 @@ async fn send_chat(state: State<'_, Engine>, payload: Value) -> Result<Value, St
         .map_err(|e| format!("对话任务异常: {e}"))?
 }
 
+/// 菜单栏托盘：常驻图标 + 「显示主窗口 / 退出」菜单（应用关闭窗口后仍可从托盘唤回）
+fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::TrayIconBuilder;
+    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 FlowLens Codex", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut b = TrayIconBuilder::with_id("flc-tray")
+        .tooltip("FlowLens Codex")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, ev| match ev.id().as_ref() {
+            "show" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon() {
+        b = b.icon(icon.clone());
+    }
+    b.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -536,6 +570,7 @@ pub fn run() {
             let eng = Engine::new(Some(app.handle().clone()))
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             app.manage(eng);
+            setup_tray(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -613,6 +648,7 @@ pub fn run() {
             set_auto_dispatch,
             audit_log,
             settings_info,
+            check_update,
             set_autostart,
             update_settings,
             open_path,

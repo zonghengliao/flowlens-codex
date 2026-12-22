@@ -1523,6 +1523,15 @@ async function act(name, el, ev) {
       break;
     }
     case 'board-role': S.boardRole = el.dataset.role || ''; renderMain(); break;
+    case 'check-update': {
+      try {
+        const r = await inv('check_update');
+        if (r.error) toast('检查更新失败：' + r.error, 'err');
+        else if (r.newer) toast(`发现新版本 v${r.latest}（当前 v${r.current}）：${r.url}`, 'ok');
+        else toast(r.note || `已是最新版本 v${r.current}`, 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
     case 'toggle-autostart': {
       try {
         const on = el.dataset.on !== '1';
@@ -2126,6 +2135,12 @@ function renderSettings() {
           <div class="path-box mono">${esc(a.path || '—')}</div>
           <div class="set-foot"><span class="grow"></span><button type="button" class="btn ${a.enabled ? '' : 'primary'}" data-act="toggle-autostart" data-on="${a.enabled ? '1' : '0'}">${a.enabled ? '关闭开机自启' : '开启开机自启'}</button></div>`;
         })()}
+      </div>
+
+      <div class="set-card">
+        <h3>版本更新</h3>
+        <div class="set-desc">当前版本 v${esc(st.version)}。检查 GitHub Releases 是否有更新版本（只读查询，不自动下载）。</div>
+        <div class="set-foot"><span class="grow"></span><button type="button" class="btn" data-act="check-update">检查更新</button></div>
       </div>
 
       <div class="set-card">

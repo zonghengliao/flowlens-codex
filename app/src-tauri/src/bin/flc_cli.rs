@@ -440,6 +440,7 @@ fn main() {
         })),
         "runs" => Ok(eng.runs(30)),
         "settings" => Ok(eng.settings_info()),
+        "check-update" => Ok(eng.check_update()),
         "autostart" => {
             let on = arg(&args, "--on").unwrap_or_default();
             if on.is_empty() {
