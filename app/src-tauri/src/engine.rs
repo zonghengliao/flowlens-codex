@@ -1448,12 +1448,19 @@ impl Engine {
             &self.app,
             json!({"type":"verifying","task_id":task_id,"run_id":run_id,"cmd":verify_cmd}),
         );
-        let verify_result = match &verify_cmd {
+        let (verify_result, verify_output) = match &verify_cmd {
             Some(cmd) => {
                 let (code, out) = sh_capture(cmd, wt, Duration::from_secs(300));
-                json!({"cmd": cmd, "exit": code, "ok": code == 0, "output": trim_text(&out, 1200)})
+                let summary = trim_text(&out, 1200);
+                (
+                    json!({"cmd": cmd, "exit": code, "ok": code == 0, "output": summary}),
+                    out,
+                )
             }
-            None => json!({"cmd": Value::Null, "exit": 0, "ok": true, "output": "未指定验证命令"}),
+            None => (
+                json!({"cmd": Value::Null, "exit": 0, "ok": true, "output": "未指定验证命令"}),
+                String::new(),
+            ),
         };
         {
             let c = self.db.lock().unwrap();
@@ -1511,7 +1518,7 @@ impl Engine {
             let reason = verification_failure_reason(
                 &verify_result["exit"],
                 verify_result["cmd"].as_str().unwrap_or(""),
-                verify_result["output"].as_str().unwrap_or(""),
+                &verify_output,
             );
             self.finish_run(
                 task_id,
@@ -3276,6 +3283,14 @@ mod v2_tests {
             "step 1\nstep 2\n\nunexpected status\n",
         );
         assert!(reason.ends_with("；错误输出：unexpected status"));
+    }
+
+    #[test]
+    fn verification_failure_reason_finds_root_cause_at_end_of_long_output() {
+        let output = format!("{}\nsh: node: command not found", "构建日志\n".repeat(300));
+        assert!(output.chars().count() > 1200);
+        let reason = verification_failure_reason(&json!(127), "pnpm test", &output);
+        assert!(reason.ends_with("；错误输出：sh: node: command not found"));
     }
 
     #[test]
