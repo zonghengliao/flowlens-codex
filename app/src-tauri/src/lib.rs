@@ -236,6 +236,16 @@ fn approve_approval(state: State<Engine>, payload: Value) -> Result<Value, Strin
 }
 
 #[tauri::command]
+fn pr_create_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    crate::engine::pr_create(&state.db, &s(&payload, "task_id"))
+}
+
+#[tauri::command]
+fn pr_refresh_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    crate::engine::pr_refresh(&state.db, &s(&payload, "task_id"))
+}
+
+#[tauri::command]
 fn review_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.review_task_force(
         &s(&payload, "task_id"),
@@ -530,6 +540,8 @@ pub fn run() {
             verify_backup,
             ack_alert,
             export_report,
+            pr_create_task,
+            pr_refresh_task,
             restore_status,
             schedule_restore,
             restart_app,
@@ -1714,6 +1726,58 @@ mod tests {
         }
         let e = eng.can_dispatch("td1").unwrap_err();
         assert!(e.contains("全局并发上限"), "实际：{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn fire_webhook_while_holding_db_lock_does_not_deadlock() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        eng.update_settings(&json!({"webhook_url": "http://127.0.0.1:1/hook"}))
+            .unwrap();
+        let c = eng.db.lock().unwrap();
+        // 持锁期间触发：只 try_lock 探测 + 后台线程，绝不再同步 lock
+        crate::engine::fire_webhook(&eng.db, "test", None, "x");
+        drop(c);
+        assert!(eng.db.try_lock().is_ok(), "锁应已释放");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pr_create_degrades_without_branch_and_remote() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = dir.join("repo-pr");
+        std::fs::create_dir_all(&repo).unwrap();
+        let st = std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success(), "git init 失败");
+        let p = eng
+            .create_project(&json!({"name": "PR 项目", "repo_path": repo.to_string_lossy()}))
+            .unwrap();
+        let pid = p["id"].as_str().unwrap().to_string();
+        let t = eng
+            .create_task(&json!({"project_id": pid, "title": "PR 任务", "spec_md": "x"}))
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        // 没有运行分支 → 降级提示
+        let e = crate::engine::pr_create(&eng.db, &tid).unwrap_err();
+        assert!(e.contains("运行分支"), "无分支应降级: {e}");
+        // 造一条带分支的 run，但仓库没有 origin → 降级提示
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at) VALUES('rpr',?,'1','test',?, 'feat/pr','succeeded',1)",
+                rusqlite::params![tid, repo.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let e2 = crate::engine::pr_create(&eng.db, &tid).unwrap_err();
+        assert!(e2.contains("origin"), "无远端应降级: {e2}");
+        // 没有 PR 时刷新 → 明确提示
+        let e3 = crate::engine::pr_refresh(&eng.db, &tid).unwrap_err();
+        assert!(e3.contains("先点"), "刷新应提示: {e3}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

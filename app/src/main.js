@@ -980,6 +980,11 @@ function renderDrawer() {
   if (st === 'blocked' || st === 'todo' || st === 'ready' || st === 'review') acts += `<button class="btn ghost sm" data-act="ai-diagnose" data-id="${esc(t.id)}">AI 诊断</button>`;
   if (st === 'todo' || st === 'ready') acts += `<button class="btn ghost sm" data-act="decompose-task" data-id="${esc(t.id)}">一键拆卡</button>`;
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button><button class="btn ghost sm" data-act="ai-review" data-id="${esc(t.id)}">AI 预审</button>`;
+  if ((d.runs || []).some((r) => r.branch)) {
+    acts += t.pr_url
+      ? `<button class="btn ghost sm" data-act="pr-refresh" data-id="${esc(t.id)}">刷新 PR</button>`
+      : `<button class="btn ghost sm" data-act="pr-create" data-id="${esc(t.id)}">建 PR</button>`;
+  }
   acts += `<button class="btn ghost sm" data-act="copy-summary" data-id="${esc(t.id)}">复制摘要</button>`;
   acts += `<button class="btn ghost sm" data-act="export-task" data-id="${esc(t.id)}">${IC.file || IC.download || ''} 导出 .md</button>`;
   if (st !== 'running') acts += `<button class="btn ghost sm" data-act="edit-task" data-id="${esc(t.id)}">${IC.edit || ''} 编辑</button>`;
@@ -990,7 +995,7 @@ function renderDrawer() {
   if (st !== 'running') acts += `<button class="btn ghost sm danger-text" data-act="delete-task" data-id="${esc(t.id)}">删除</button>`;
 
   setHtml(headEl, `<div class="drawer-top"><h2>${esc(t.title)}</h2><button class="xbtn" data-act="close-drawer">${IC.x}</button></div>
-      <div class="drawer-id">${statusPill(st)}<span>${esc(t.id)}</span><span>·</span><span>${ROLE_ICON[t.role_id] || '🤖'} ${esc(t.role_name || '')}</span><span>·</span><span>沙箱 ${esc(t.sandbox || '')}</span></div>
+      <div class="drawer-id">${statusPill(st)}<span>${esc(t.id)}</span><span>·</span><span>${ROLE_ICON[t.role_id] || '🤖'} ${esc(t.role_name || '')}</span><span>·</span><span>沙箱 ${esc(t.sandbox || '')}</span>${t.pr_url ? `<span>·</span><a class="pr-link" href="${esc(t.pr_url)}" target="_blank" rel="noopener">PR ${esc(t.pr_state || '')}</a>` : ''}</div>
       <div class="drawer-actions">${acts}</div>`);
   setHtml(tabsEl, tabs.map(([k, l]) => `<button class="tab ${S.drawerTab === k ? 'on' : ''}" data-act="drawer-tab" data-tab="${k}">${l}</button>`).join(''));
   setHtml(bodyEl, body);
@@ -1136,6 +1141,10 @@ function openProjectModal(p = null) {
       <div class="field"><label>项目 token 预算 <span class="hint">0 = 不限制</span></label><input class="inp mono" name="budget_tokens" value="${esc((p && p.budget_tokens) || '')}" placeholder="例如 2000000" /></div>
     </div>
     <div class="field"><label>项目规约 <span class="hint">会注入每次任务上下文</span></label><textarea class="inp" name="conventions_md" rows="3" placeholder="代码风格、禁区、常用命令…">${v('conventions_md')}</textarea></div>
+    <div class="form-row">
+      <div class="field"><label>技能白名单 <span class="hint">逗号分隔；留空 = 不限制</span></label><input class="inp mono" name="allowed_skills" value="${v('allowed_skills')}" placeholder="例如：rustfmt, review" /></div>
+      <div class="field"><label>插件白名单 <span class="hint">逗号分隔；留空 = 不限制</span></label><input class="inp mono" name="allowed_plugins" value="${v('allowed_plugins')}" placeholder="例如：git, docs" /></div>
+    </div>
     <div class="mfoot">${edit ? '<button type="button" class="btn ghost" data-act="scan-repo" data-id="' + esc(p.id) + '">扫描仓库生成规约</button>' : ''}<span class="grow"></span><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">${edit ? '保存修改' : '登记项目'}</button></div>
   </form>`);
 }
@@ -1252,7 +1261,7 @@ async function submitForm(form) {
   const fd = new FormData(form);
   const g = (k) => String(fd.get(k) ?? '').trim();
   if (f === 'project') {
-    const data = { name: g('name'), repo_path: g('repo_path'), description: g('description'), build_cmd: g('build_cmd'), test_cmd: g('test_cmd'), conventions_md: g('conventions_md'), default_branch: g('default_branch'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null };
+    const data = { name: g('name'), repo_path: g('repo_path'), description: g('description'), build_cmd: g('build_cmd'), test_cmd: g('test_cmd'), conventions_md: g('conventions_md'), allowed_skills: g('allowed_skills'), allowed_plugins: g('allowed_plugins'), default_branch: g('default_branch'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null };
     if (form.dataset.id) {
       await inv('update_project', { ...data, id: form.dataset.id });
       S.projects = await inv('list_projects');
@@ -1314,7 +1323,7 @@ async function submitForm(form) {
   } else if (f === 'chat') {
     await sendChat();
   } else if (f === 'settings') {
-    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false', wip_global: g('wip_global'), wip_per_project: g('wip_per_project') };
+    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false', wip_global: g('wip_global'), wip_per_project: g('wip_per_project'), webhook_url: g('webhook_url') };
     try {
       const r = await inv('update_settings', payload);
       S.settings = await inv('settings_info');
@@ -1693,6 +1702,23 @@ async function act(name, el, ev) {
     }
     case 'close-drawer': S.drawerId = null; S.detail = null; renderDrawer(); break;
     case 'drawer-tab': S.drawerTab = el.dataset.tab; renderDrawer(); break;
+    case 'pr-create': {
+      el.disabled = true; toast('推送分支并创建 PR…', 'ok');
+      try {
+        const q = await inv('pr_create_task', { task_id: id });
+        S.detail = await inv('task_detail', { task_id: S.drawerId });
+        renderDrawer(); toast('PR ' + (q.state || '') + '：' + (q.url || ''), 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); el.disabled = false; }
+      break;
+    }
+    case 'pr-refresh': {
+      try {
+        const q = await inv('pr_refresh_task', { task_id: id });
+        S.detail = await inv('task_detail', { task_id: S.drawerId });
+        renderDrawer(); toast('PR 状态 ' + (q.state || ''), 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
     case 'ai-review': {
       if (S.reviewing) break;
       S.reviewing = true; toast('AI 预审进行中…', 'ok');
@@ -2072,6 +2098,10 @@ function renderSettings() {
         <div class="set-grid" style="margin-top:12px">
           <div class="field"><label>全局并发上限</label><input class="inp mono" name="wip_global" value="${esc(st.wip_global || '2')}" placeholder="2" /></div>
           <div class="field"><label>单项目并发上限</label><input class="inp mono" name="wip_per_project" value="${esc(st.wip_per_project || '1')}" placeholder="1" /></div>
+        </div>
+        <div class="set-desc" style="margin-top:12px">通知 Webhook：审批请求、任务通过/阻塞时 POST 一条 JSON（飞书/Slack/自定义均可，含 flowlens-codex://task/&lt;id&gt; 跳转链接）；留空关闭。</div>
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>Webhook 地址</label><input class="inp mono" name="webhook_url" value="${esc(st.webhook_url || '')}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…" /></div>
         </div>
         <label class="check-line" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" name="auto_pre_review" ${st.auto_pre_review === 'true' ? 'checked' : ''}/> 进入待验收时自动跑 AI 预审</label>
         <div class="set-foot"><span class="grow"></span><button class="btn primary" type="submit">保存设置</button></div>

@@ -246,7 +246,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|e| format!("升级任务表失败: {e}"))?;
     }
     // 旧库升级：运行基线提交（用于 diff 审阅）、项目预算
-    let adds: [(&str, &str, &str); 6] = [
+    let adds: [(&str, &str, &str); 10] = [
         (
             "task_runs",
             "base_commit",
@@ -276,6 +276,26 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             "tasks",
             "ai_verdict",
             "ALTER TABLE tasks ADD COLUMN ai_verdict TEXT",
+        ),
+        (
+            "projects",
+            "allowed_skills",
+            "ALTER TABLE projects ADD COLUMN allowed_skills TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "projects",
+            "allowed_plugins",
+            "ALTER TABLE projects ADD COLUMN allowed_plugins TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "tasks",
+            "pr_url",
+            "ALTER TABLE tasks ADD COLUMN pr_url TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "tasks",
+            "pr_state",
+            "ALTER TABLE tasks ADD COLUMN pr_state TEXT NOT NULL DEFAULT ''",
         ),
     ];
     for (tbl, col, ddl) in adds {

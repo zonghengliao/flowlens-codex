@@ -28,6 +28,8 @@ fn main() {
             "build_cmd": arg(&args, "--build").unwrap_or_default(),
             "test_cmd": arg(&args, "--test").unwrap_or_default(),
             "conventions_md": arg(&args, "--conv").unwrap_or_default(),
+            "allowed_skills": arg(&args, "--allow-skills").unwrap_or_default(),
+            "allowed_plugins": arg(&args, "--allow-plugins").unwrap_or_default(),
         })),
         "project-list" => Ok(eng.projects()),
         "project-update" => {
@@ -40,6 +42,8 @@ fn main() {
                 ("--test", "test_cmd"),
                 ("--conv", "conventions_md"),
                 ("--branch", "default_branch"),
+                ("--allow-skills", "allowed_skills"),
+                ("--allow-plugins", "allowed_plugins"),
             ] {
                 if let Some(v) = arg(&args, flag) {
                     p[key] = json!(v);
@@ -175,6 +179,38 @@ fn main() {
             .map(|_| json!({"ok": true}))
             .map_err(|e| format!("错误: {e}")),
         "preflight" => eng.can_dispatch(&arg(&args, "--id").unwrap_or_default()),
+        "preview-prompt" => eng.preview_prompt(&arg(&args, "--id").unwrap_or_default()),
+        "cred-set" => (|| -> Result<Value, String> {
+            let value = match arg(&args, "--value") {
+                Some(v) => v,
+                None => {
+                    let mut line = String::new();
+                    std::io::stdin()
+                        .read_line(&mut line)
+                        .map_err(|e| e.to_string())?;
+                    line.trim().to_string()
+                }
+            };
+            flowlens_codex_lib::engine::cred_set(
+                &arg(&args, "--name").unwrap_or_default(),
+                &value,
+            )?;
+            Ok(json!({"ok": true}))
+        })(),
+        "cred-list" => Ok(flowlens_codex_lib::engine::cred_list()),
+        "cred-del" => flowlens_codex_lib::engine::cred_delete(
+            &arg(&args, "--name").unwrap_or_default(),
+        )
+        .map(|_| json!({"ok": true})),
+        "webhook-test" => {
+            flowlens_codex_lib::engine::fire_webhook_sync(
+                &eng.db,
+                &arg(&args, "--kind").unwrap_or_else(|| "test".into()),
+                arg(&args, "--task").as_deref(),
+                &arg(&args, "--text").unwrap_or_else(|| "测试通知".into()),
+            );
+            Ok(json!({"ok": true}))
+        }
         "dispatch" => {
             // 独立进程一退出，派发起的会话线程就跟着没了，任务会永远卡在 running。
             // 所以 CLI 的 dispatch 与 run 同义：派发并等到任务离开 running 再返回。
@@ -327,6 +363,14 @@ fn main() {
         })),
         "milestone-delete" => eng.delete_milestone(&arg(&args, "--id").unwrap_or_default()),
         "accept-ready" => eng.accept_ready_tasks(&arg(&args, "--project").unwrap_or_default()),
+        "pr-create" => flowlens_codex_lib::engine::pr_create(
+            &eng.db,
+            &arg(&args, "--id").unwrap_or_default(),
+        ),
+        "pr-refresh" => flowlens_codex_lib::engine::pr_refresh(
+            &eng.db,
+            &arg(&args, "--id").unwrap_or_default(),
+        ),
         "schedule-list" => Ok(eng.list_schedules(&arg(&args, "--project").unwrap_or_default())),
         "schedule-upsert" => eng.upsert_schedule(&json!({
             "id": arg(&args, "--id"),
@@ -389,6 +433,7 @@ fn main() {
                 ("--codex-args", "codex_args"),
                 ("--wip-global", "wip_global"),
                 ("--wip-per-project", "wip_per_project"),
+                ("--webhook-url", "webhook_url"),
             ] {
                 if let Some(v) = arg(&args, flag) {
                     p[key] = json!(v);

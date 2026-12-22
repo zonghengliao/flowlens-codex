@@ -661,6 +661,12 @@ fn handle_approval_request(inner: &Arc<SessionInner>, rpc_id: Value, method: &st
                 json!({"approval_id": approval_id, "method": method, "kind": kind, "request": params}),
             );
         }
+        crate::engine::fire_webhook(
+            &inner.db,
+            "approval",
+            Some(&inner.task_id),
+            &format!("需要你审批：{kind}（{}）", method),
+        );
     }
     emit(
         &inner.app,

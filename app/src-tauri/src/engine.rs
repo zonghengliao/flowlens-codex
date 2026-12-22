@@ -534,7 +534,8 @@ impl Engine {
             (SELECT COUNT(*) FROM approvals a WHERE a.status='pending' AND a.task_id IN (SELECT id FROM tasks t WHERE t.project_id=p.id)),
             (SELECT COUNT(*) FROM memories m WHERE m.scope_id=p.id AND m.status='active'),
             (SELECT COUNT(*) FROM memories m WHERE m.scope_id=p.id AND m.status='candidate'),
-            (SELECT MAX(e.at) FROM task_events e WHERE e.task_id IN (SELECT id FROM tasks t WHERE t.project_id=p.id))
+            (SELECT MAX(e.at) FROM task_events e WHERE e.task_id IN (SELECT id FROM tasks t WHERE t.project_id=p.id)),
+            COALESCE(p.allowed_skills,''), COALESCE(p.allowed_plugins,'')
             FROM projects p WHERE p.deleted_at IS NULL ORDER BY p.created_at DESC";
         let mut out = Vec::new();
         if let Ok(mut st) = c.prepare(sql) {
@@ -549,7 +550,8 @@ impl Engine {
                     "task_review": r.get::<_, i64>(11).unwrap_or(0), "task_done": r.get::<_, i64>(12).unwrap_or(0),
                     "task_blocked": r.get::<_, i64>(13).unwrap_or(0), "pending_approvals": r.get::<_, i64>(14).unwrap_or(0),
                     "mem_active": r.get::<_, i64>(15).unwrap_or(0), "mem_candidate": r.get::<_, i64>(16).unwrap_or(0),
-                    "last_activity_at": r.get::<_, Option<i64>>(17).ok().flatten()
+                    "last_activity_at": r.get::<_, Option<i64>>(17).ok().flatten(),
+                    "allowed_skills": db::row_str(r,18), "allowed_plugins": db::row_str(r,19)
                 }))
             }) {
                 for x in rows.flatten() { out.push(x); }
@@ -599,13 +601,15 @@ impl Engine {
         let id = new_id("prj");
         let c = self.db.lock().unwrap();
         c.execute(
-            "INSERT INTO projects(id,name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,budget_tokens,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO projects(id,name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,budget_tokens,allowed_skills,allowed_plugins,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![id, name, p.get("description").and_then(|v| v.as_str()).unwrap_or(""), repo,
                 p.get("default_branch").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("main"),
                 p.get("build_cmd").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("test_cmd").and_then(|v| v.as_str()).unwrap_or(""),
-                p.get("conventions_md").and_then(|v| v.as_str()).unwrap_or(""),
+                sanitize_secrets(p.get("conventions_md").and_then(|v| v.as_str()).unwrap_or("")),
                 p.get("budget_tokens").and_then(|v| v.as_i64()),
+                norm_list(p.get("allowed_skills").and_then(|v| v.as_str()).unwrap_or("")),
+                norm_list(p.get("allowed_plugins").and_then(|v| v.as_str()).unwrap_or("")),
                 now(), now()],
         ).map_err(|e| format!("创建项目失败: {e}"))?;
         db::audit(
@@ -629,15 +633,26 @@ impl Engine {
             return Err("缺少项目 ID".into());
         }
         let c = self.db.lock().unwrap();
-        type Row = (String, String, String, String, String, String, String);
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        );
         let old: Option<Row> = c
             .query_row(
-                "SELECT name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md FROM projects WHERE id=? AND deleted_at IS NULL",
+                "SELECT name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,COALESCE(allowed_skills,''),COALESCE(allowed_plugins,'') FROM projects WHERE id=? AND deleted_at IS NULL",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )
             .ok();
-        let Some((o_name, o_desc, o_repo, o_branch, o_build, o_test, o_conv)) = old else {
+        let Some((o_name, o_desc, o_repo, o_branch, o_build, o_test, o_conv, o_sk, o_pl)) = old
+        else {
             return Err("项目不存在".into());
         };
         let pick = |k: &str, dflt: &str| {
@@ -652,7 +667,9 @@ impl Engine {
         let branch = pick("default_branch", &o_branch);
         let build = pick("build_cmd", &o_build);
         let test = pick("test_cmd", &o_test);
-        let conv = pick("conventions_md", &o_conv);
+        let conv = sanitize_secrets(&pick("conventions_md", &o_conv));
+        let skills = norm_list(&pick("allowed_skills", &o_sk));
+        let plugins = norm_list(&pick("allowed_plugins", &o_pl));
         if name.is_empty() {
             return Err("项目名称不能为空".into());
         }
@@ -673,8 +690,8 @@ impl Engine {
             branch
         };
         c.execute(
-            "UPDATE projects SET name=?,description=?,repo_path=?,default_branch=?,build_cmd=?,test_cmd=?,conventions_md=?,budget_tokens=?,updated_at=? WHERE id=?",
-            params![name, desc, repo, branch, build, test, conv, p.get("budget_tokens").and_then(|v| v.as_i64()), now(), id],
+            "UPDATE projects SET name=?,description=?,repo_path=?,default_branch=?,build_cmd=?,test_cmd=?,conventions_md=?,budget_tokens=?,allowed_skills=?,allowed_plugins=?,updated_at=? WHERE id=?",
+            params![name, desc, repo, branch, build, test, conv, p.get("budget_tokens").and_then(|v| v.as_i64()), skills, plugins, now(), id],
         )
         .map_err(|e| format!("更新项目失败: {e}"))?;
         db::audit(
@@ -1002,8 +1019,8 @@ impl Engine {
                 p.get("parent_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
                 title, status,
                 p.get("role_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("role-dev"),
-                p.get("spec_md").and_then(|v| v.as_str()).unwrap_or(""),
-                p.get("acceptance").cloned().unwrap_or(json!([])).to_string(),
+                sanitize_secrets(p.get("spec_md").and_then(|v| v.as_str()).unwrap_or("")),
+                sanitize_secrets(&p.get("acceptance").cloned().unwrap_or(json!([])).to_string()),
                 p.get("verify_cmd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
                 p.get("budget_tokens").and_then(|v| v.as_i64()),
                 p.get("sort").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -1068,7 +1085,7 @@ impl Engine {
         let spec = p
             .get("spec_md")
             .and_then(|v| v.as_str())
-            .map(|v| v.to_string())
+            .map(|v| sanitize_secrets(v))
             .unwrap_or(cur_row.0);
         let acceptance = match p.get("acceptance") {
             Some(Value::Array(_)) => p["acceptance"].to_string(),
@@ -1658,6 +1675,7 @@ impl Engine {
                 ));
             }
         }
+        let md = redact_secrets(&md);
         let dir = db::data_dir().join("exports");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
         let slug: String = title
@@ -1851,9 +1869,9 @@ impl Engine {
         }
         let proj = c
             .query_row(
-                "SELECT name,repo_path,default_branch,build_cmd,test_cmd,conventions_md FROM projects WHERE id=? AND deleted_at IS NULL",
+                "SELECT name,repo_path,default_branch,build_cmd,test_cmd,conventions_md,COALESCE(allowed_skills,''),COALESCE(allowed_plugins,'') FROM projects WHERE id=? AND deleted_at IS NULL",
                 params![t["project_id"].as_str().unwrap_or("")],
-                |r| Ok(json!({"name": db::row_str(r,0), "repo_path": db::row_str(r,1), "default_branch": db::row_str(r,2), "build_cmd": db::row_str(r,3), "test_cmd": db::row_str(r,4), "conventions_md": db::row_str(r,5)})),
+                |r| Ok(json!({"name": db::row_str(r,0), "repo_path": db::row_str(r,1), "default_branch": db::row_str(r,2), "build_cmd": db::row_str(r,3), "test_cmd": db::row_str(r,4), "conventions_md": db::row_str(r,5), "allowed_skills": db::row_str(r,6), "allowed_plugins": db::row_str(r,7)})),
             )
             .map_err(|_| "项目不存在".to_string())?;
         let repo = proj["repo_path"].as_str().unwrap_or("");
@@ -1892,6 +1910,17 @@ impl Engine {
     pub fn can_dispatch(&self, task_id: &str) -> Result<Value, String> {
         let c = self.db.lock().unwrap();
         self.preflight(&c, task_id)
+    }
+
+    /// 预览派发提示词（不真正派发）：验证 <ref:NAME> 解析与项目技能/插件白名单生效
+    pub fn preview_prompt(&self, task_id: &str) -> Result<Value, String> {
+        let pre = {
+            let c = self.db.lock().unwrap();
+            self.preflight(&c, task_id)?
+        };
+        let c = self.db.lock().unwrap();
+        let (_, prompt, dev) = self.build_context(&c, &pre, 1, "preview")?;
+        Ok(json!({"prompt": prompt, "dev": dev}))
     }
 
     pub fn dispatch(&self, task_id: &str) -> Result<String, String> {
@@ -2273,6 +2302,21 @@ impl Engine {
         }
         prompt.push_str(&prev_line);
         prompt.push_str("\n## 交付要求\n1. 完成后自检验收标准。\n2. 不要执行 git push 或修改主工作区。\n3. 最后一条消息用中文给出：改了什么 / 动了哪些文件 / 验证结果（命令与退出码）/ 未解决或待确认的问题。\n");
+        let wl_sk = proj["allowed_skills"].as_str().unwrap_or("");
+        let wl_pl = proj["allowed_plugins"].as_str().unwrap_or("");
+        if !wl_sk.is_empty() || !wl_pl.is_empty() {
+            prompt.push_str("\n## 技能与插件白名单\n");
+            if !wl_sk.is_empty() {
+                prompt.push_str(&format!(
+                    "- 只允许使用这些技能：{wl_sk}；白名单之外的技能一律不要加载或调用（即使本机已安装）。\n"
+                ));
+            }
+            if !wl_pl.is_empty() {
+                prompt.push_str(&format!(
+                    "- 只允许使用这些插件：{wl_pl}；白名单之外的插件一律不要加载或调用。\n"
+                ));
+            }
+        }
 
         // token 预算截断：按段裁剪总长
         let max_chars = budget * 2;
@@ -2282,6 +2326,8 @@ impl Engine {
                 prompt.chars().take(max_chars).collect::<String>()
             );
         }
+        // <ref:NAME> 只在这里解析成真实值送进模型；库里的任务书/上下文包保持引用形态
+        let prompt = resolve_refs(&prompt);
         let token_est = approx_tokens(&prompt);
         let dev = format!(
             "{}\n\n## 角色职责\n{}",
@@ -2802,6 +2848,14 @@ impl Engine {
                 "system",
                 json!({"status": run_status, "reason": reason, "task_status": st}),
             );
+            if st == "blocked" {
+                fire_webhook(
+                    &self.db,
+                    "task_blocked",
+                    Some(task_id),
+                    &format!("任务阻塞：{}", reason.as_deref().unwrap_or("未知原因")),
+                );
+            }
             db::audit(
                 &c,
                 "system",
@@ -3176,6 +3230,12 @@ impl Engine {
                 ev["branch_kept"] = json!(b);
             }
             db::event(&c, Some(task_id), None, "accepted", "human", ev.clone());
+            fire_webhook(
+                &self.db,
+                "task_done",
+                Some(task_id),
+                &format!("任务通过验收：{task_id}"),
+            );
             db::audit(
                 &c,
                 "human",
@@ -3204,6 +3264,12 @@ impl Engine {
                 "rejected",
                 "human",
                 json!({"note": note}),
+            );
+            fire_webhook(
+                &self.db,
+                "task_blocked",
+                Some(task_id),
+                &format!("验收被打回：{note}"),
             );
             db::audit(&c, "human", "task_reject", task_id, json!({"note": note}));
             create_review_memory(&c, task_id, false, note);
@@ -3896,7 +3962,7 @@ impl Engine {
     /// C3：报告导出为 Markdown 文件（写到 <data>/exports/）
     pub fn export_report(&self, project_id: &str, days: i64) -> Result<Value, String> {
         let r = self.report(project_id, days)?;
-        let text = r["text"].as_str().unwrap_or("").to_string();
+        let text = redact_secrets(r["text"].as_str().unwrap_or(""));
         let dir = db::data_dir().join("exports");
         std::fs::create_dir_all(&dir).map_err(|e| format!("建导出目录失败: {e}"))?;
         let path = dir.join(format!(
@@ -4459,9 +4525,9 @@ impl Engine {
         let c = self.db.lock().unwrap();
         let task: Value = c
             .query_row(
-                "SELECT t.id,t.project_id,t.parent_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.blocker_reason,t.created_at,t.started_at,t.done_at,r.name,r.sandbox,t.sort,t.archived_at FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=? AND t.deleted_at IS NULL",
+                "SELECT t.id,t.project_id,t.parent_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.blocker_reason,t.created_at,t.started_at,t.done_at,r.name,r.sandbox,t.sort,t.archived_at,COALESCE(t.pr_url,''),COALESCE(t.pr_state,'') FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=? AND t.deleted_at IS NULL",
                 params![task_id],
-                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "parent_id": r.get::<_, Option<String>>(2).ok().flatten(), "title": db::row_str(r,3), "status": db::row_str(r,4), "role_id": db::row_str(r,5), "spec_md": db::row_str(r,6), "acceptance": db::row_json(r,7, json!([])), "verify_cmd": r.get::<_, Option<String>>(8).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(9).ok().flatten(), "blocker_reason": r.get::<_, Option<String>>(10).ok().flatten(), "created_at": r.get::<_, i64>(11).unwrap_or(0), "started_at": r.get::<_, Option<i64>>(12).ok().flatten(), "done_at": r.get::<_, Option<i64>>(13).ok().flatten(), "role_name": db::row_str(r,14), "sandbox": db::row_str(r,15), "sort": r.get::<_, i64>(16).unwrap_or(0), "archived_at": r.get::<_, Option<i64>>(17).ok().flatten()})),
+                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "parent_id": r.get::<_, Option<String>>(2).ok().flatten(), "title": db::row_str(r,3), "status": db::row_str(r,4), "role_id": db::row_str(r,5), "spec_md": db::row_str(r,6), "acceptance": db::row_json(r,7, json!([])), "verify_cmd": r.get::<_, Option<String>>(8).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(9).ok().flatten(), "blocker_reason": r.get::<_, Option<String>>(10).ok().flatten(), "created_at": r.get::<_, i64>(11).unwrap_or(0), "started_at": r.get::<_, Option<i64>>(12).ok().flatten(), "done_at": r.get::<_, Option<i64>>(13).ok().flatten(), "role_name": db::row_str(r,14), "sandbox": db::row_str(r,15), "sort": r.get::<_, i64>(16).unwrap_or(0), "archived_at": r.get::<_, Option<i64>>(17).ok().flatten(), "pr_url": db::row_str(r,18), "pr_state": db::row_str(r,19)})),
             )
             .map_err(|_| "任务不存在".to_string())?;
         let runs: Vec<Value> = {
@@ -4937,6 +5003,449 @@ fn unlock_dependents(c: &Connection, finished_id: &str) -> Vec<String> {
         }
     }
     out
+}
+
+// ===================== D3：凭据引用、脱敏、技能白名单、webhook =====================
+
+fn creds_file() -> PathBuf {
+    db::data_dir().join("credentials.json")
+}
+
+/// 凭据库：只存在数据目录的 credentials.json（0600），数据库只存 <ref:NAME>
+pub fn creds_read() -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(creds_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn creds_write(m: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let dir = db::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    let p = creds_file();
+    std::fs::write(
+        &p,
+        serde_json::to_string_pretty(&Value::Object(m.clone())).unwrap(),
+    )
+    .map_err(|e| format!("写凭据文件失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn cred_set(name: &str, value: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.len() > 64
+        || !n
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        return Err("凭据名只能用字母、数字、_ - .，长度 1–64".into());
+    }
+    if value.is_empty() {
+        return Err("凭据值不能为空".into());
+    }
+    let mut m = creds_read();
+    m.insert(n.to_string(), json!(value));
+    creds_write(&m)
+}
+
+pub fn cred_delete(name: &str) -> Result<(), String> {
+    let mut m = creds_read();
+    if m.remove(name).is_none() {
+        return Err(format!("凭据不存在：{name}"));
+    }
+    creds_write(&m)
+}
+
+/// 列表只回名字与掩码，不回明文
+pub fn cred_list() -> Value {
+    let m = creds_read();
+    let mut arr: Vec<Value> = m
+        .iter()
+        .map(|(k, v)| {
+            let s = v.as_str().unwrap_or("");
+            let n = s.chars().count();
+            let tail: String = s.chars().skip(n.saturating_sub(4)).collect();
+            json!({"name": k, "len": n, "masked": format!("••••{tail}")})
+        })
+        .collect();
+    arr.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    json!(arr)
+}
+
+fn secret_pairs() -> Vec<(String, String)> {
+    let mut m: Vec<(String, String)> = creds_read()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v.as_str()?.to_string())))
+        .filter(|(_, v)| v.chars().count() >= 4)
+        .collect();
+    m.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    m
+}
+
+/// 把 <ref:NAME> 换成真实值：只在拼给模型的提示词时用，结果不落库
+pub fn resolve_refs(text: &str) -> String {
+    if !text.contains("<ref:") {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (k, v) in creds_read() {
+        if let Some(val) = v.as_str() {
+            if !val.is_empty() {
+                out = out.replace(&format!("<ref:{k}>"), val);
+            }
+        }
+    }
+    out
+}
+
+/// 入库前把已知凭据明文换成 <ref:NAME>，保证字面量不进数据库
+pub fn sanitize_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for (k, v) in secret_pairs() {
+        if out.contains(&v) {
+            out = out.replace(&v, &format!("<ref:{k}>"));
+        }
+    }
+    out
+}
+
+/// 脱敏：导出/日志把已知凭据明文打码
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for (k, v) in secret_pairs() {
+        out = out.replace(&v, &format!("••••{k}"));
+    }
+    out
+}
+
+/// 规范化技能/插件白名单文本：逗号/空白分隔，去重保序
+pub fn norm_list(raw: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for tok in raw.split(|ch: char| ch == ',' || ch == '，' || ch.is_whitespace()) {
+        let t = tok.trim();
+        if !t.is_empty() && !seen.iter().any(|x| x == t) {
+            seen.push(t.to_string());
+        }
+    }
+    seen.join(", ")
+}
+
+/// 同步发一条 webhook（curl），结果写 webhook_sent 事件；供 CLI 测试用
+pub fn fire_webhook_sync(
+    db: &Arc<Mutex<Connection>>,
+    kind: &str,
+    task_id: Option<&str>,
+    text: &str,
+) {
+    let (url, title, link) = {
+        let c = match db.lock() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let url = get_setting_raw(&c, "webhook_url").unwrap_or_default();
+        if url.trim().is_empty() {
+            return;
+        }
+        let title = task_id
+            .and_then(|id| {
+                c.query_row("SELECT title FROM tasks WHERE id=?", params![id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok()
+            })
+            .unwrap_or_default();
+        let link = task_id
+            .map(|id| format!("flowlens-codex://task/{id}"))
+            .unwrap_or_default();
+        (url.trim().to_string(), title, link)
+    };
+    let line = format!("【FlowLens】{text}");
+    let body = json!({
+        "event": kind, "text": line, "title": title, "task_id": task_id.unwrap_or(""), "link": link,
+        "msg_type": "text", "content": {"text": format!("{line}\n{link}")}
+    })
+    .to_string();
+    let mut ok = false;
+    let mut code = String::new();
+    let mut err = String::new();
+    match std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "-m",
+            "8",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+            url.as_str(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(mut ch) => {
+            if let Some(mut si) = ch.stdin.take() {
+                use std::io::Write;
+                let _ = si.write_all(body.as_bytes());
+            }
+            match ch.wait_with_output() {
+                Ok(o) => {
+                    code = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    ok = code.starts_with('2');
+                    if !ok {
+                        err = String::from_utf8_lossy(&o.stderr)
+                            .trim()
+                            .chars()
+                            .take(200)
+                            .collect();
+                    }
+                }
+                Err(e) => err = e.to_string(),
+            }
+        }
+        Err(e) => err = e.to_string(),
+    }
+    if let Ok(c) = db.lock() {
+        db::event(
+            &c,
+            task_id,
+            None,
+            "webhook_sent",
+            "system",
+            json!({"event": kind, "ok": ok, "status": code, "error": err}),
+        );
+    }
+}
+
+/// 异步发 webhook：不阻塞任务主流程
+pub fn fire_webhook(db: &Arc<Mutex<Connection>>, kind: &str, task_id: Option<&str>, text: &str) {
+    // 调用方可能正持有数据库锁（review/阻塞分支里），这里只用 try_lock 探测；
+    // 探测不到就交给后台线程自己读设置，绝不能同步再 lock（会自锁死）
+    let has_url = match db.try_lock() {
+        Ok(c) => get_setting_raw(&c, "webhook_url")
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false),
+        Err(_) => true,
+    };
+    if !has_url {
+        return;
+    }
+    let db = db.clone();
+    let kind = kind.to_string();
+    let task_id = task_id.map(|s| s.to_string());
+    let text = text.to_string();
+    std::thread::spawn(move || fire_webhook_sync(&db, &kind, task_id.as_deref(), &text));
+}
+
+/// D3：GitHub PR —— 把任务分支推到 origin 并用 gh 建 PR；缺 gh/远端时返回可读降级提示（不抛底）
+pub fn pr_create(db: &Arc<Mutex<Connection>>, task_id: &str) -> Result<Value, String> {
+    let (repo, branch, default_branch, title, spec) = {
+        let c = db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let row = c
+            .query_row(
+                "SELECT p.repo_path,p.default_branch,t.title,COALESCE(t.spec_md,'') FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=? AND t.deleted_at IS NULL",
+                params![task_id],
+                |r| {
+                    Ok((
+                        db::row_str(r, 0),
+                        db::row_str(r, 1),
+                        db::row_str(r, 2),
+                        db::row_str(r, 3),
+                    ))
+                },
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        let branch: Option<String> = c
+            .query_row(
+                "SELECT branch FROM task_runs WHERE task_id=? AND branch IS NOT NULL AND branch<>'' ORDER BY attempt DESC LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(branch) = branch else {
+            return Err("该任务还没有运行分支（先派发跑过一次再建 PR）".to_string());
+        };
+        let base = if row.1.is_empty() {
+            "main".to_string()
+        } else {
+            row.1
+        };
+        (row.0, branch, base, row.2, row.3)
+    };
+    let remote = std::process::Command::new("git")
+        .args(["-C", &repo, "remote"])
+        .output()
+        .map_err(|e| format!("执行 git 失败：{e}"))?;
+    if !String::from_utf8_lossy(&remote.stdout)
+        .lines()
+        .any(|l| l.trim() == "origin")
+    {
+        return Err(
+            "仓库未配置 git 远端 origin，PR 功能已降级：先 git remote add origin <GitHub 仓库地址>"
+                .to_string(),
+        );
+    }
+    if std::process::Command::new("gh")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return Err(
+            "未安装 gh（GitHub CLI），PR 功能已降级：brew install gh && gh auth login 后重试"
+                .to_string(),
+        );
+    }
+    let push = std::process::Command::new("git")
+        .args(["-C", &repo, "push", "-u", "origin", &branch])
+        .output()
+        .map_err(|e| format!("推送分支失败：{e}"))?;
+    if !push.status.success() {
+        let err: String = String::from_utf8_lossy(&push.stderr)
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        return Err(format!("推送分支失败：{err}"));
+    }
+    let body = format!("{spec}\n\n- 任务：{task_id}\n- 分支：{branch}");
+    let out = std::process::Command::new("gh")
+        .current_dir(&repo)
+        .args([
+            "pr",
+            "create",
+            "--head",
+            &branch,
+            "--base",
+            &default_branch,
+            "--title",
+            &title,
+            "--body",
+            &body,
+        ])
+        .output()
+        .map_err(|e| format!("gh pr create 失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !err.to_lowercase().contains("already exists") {
+            let short: String = err.chars().take(300).collect();
+            return Err(format!("gh 建 PR 失败：{short}"));
+        }
+    }
+    let view = std::process::Command::new("gh")
+        .current_dir(&repo)
+        .args(["pr", "view", &branch, "--json", "url,state,number"])
+        .output()
+        .map_err(|e| format!("gh pr view 失败：{e}"))?;
+    if !view.status.success() {
+        let err: String = String::from_utf8_lossy(&view.stderr)
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
+        return Err(format!("分支已推送但查询 PR 状态失败：{err}"));
+    }
+    let v: Value =
+        serde_json::from_slice(&view.stdout).map_err(|e| format!("解析 PR 信息失败：{e}"))?;
+    let url = v["url"].as_str().unwrap_or("").to_string();
+    let state = v["state"].as_str().unwrap_or("OPEN").to_string();
+    if let Ok(c) = db.lock() {
+        let _ = c.execute(
+            "UPDATE tasks SET pr_url=?, pr_state=?, updated_at=? WHERE id=?",
+            params![url, state, now(), task_id],
+        );
+        db::event(
+            &c,
+            Some(task_id),
+            None,
+            "pr_created",
+            "system",
+            json!({"url": url, "state": state, "branch": branch}),
+        );
+    }
+    Ok(json!({"url": url, "state": state, "branch": branch, "number": v["number"].clone()}))
+}
+
+/// D3：刷新 PR 状态（gh pr view 回写 tasks.pr_state）
+pub fn pr_refresh(db: &Arc<Mutex<Connection>>, task_id: &str) -> Result<Value, String> {
+    let (repo, url, branch) = {
+        let c = db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let row = c
+            .query_row(
+                "SELECT p.repo_path,COALESCE(t.pr_url,'') FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=? AND t.deleted_at IS NULL",
+                params![task_id],
+                |r| Ok((db::row_str(r, 0), db::row_str(r, 1))),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        let branch: Option<String> = c
+            .query_row(
+                "SELECT branch FROM task_runs WHERE task_id=? AND branch IS NOT NULL AND branch<>'' ORDER BY attempt DESC LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .ok();
+        (row.0, row.1, branch.unwrap_or_default())
+    };
+    if url.is_empty() {
+        return Err("该任务还没有 PR，先点「建 PR」".to_string());
+    }
+    if std::process::Command::new("gh")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return Err("未安装 gh（GitHub CLI），PR 状态刷新已降级".to_string());
+    }
+    let target = if url.is_empty() {
+        branch.clone()
+    } else {
+        url.clone()
+    };
+    let view = std::process::Command::new("gh")
+        .current_dir(&repo)
+        .args(["pr", "view", &target, "--json", "url,state,number"])
+        .output()
+        .map_err(|e| format!("gh pr view 失败：{e}"))?;
+    if !view.status.success() {
+        let err: String = String::from_utf8_lossy(&view.stderr)
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
+        return Err(format!("刷新 PR 状态失败：{err}"));
+    }
+    let v: Value =
+        serde_json::from_slice(&view.stdout).map_err(|e| format!("解析 PR 信息失败：{e}"))?;
+    let new_url = v["url"].as_str().unwrap_or("").to_string();
+    let state = v["state"].as_str().unwrap_or("").to_string();
+    if let Ok(c) = db.lock() {
+        let _ = c.execute(
+            "UPDATE tasks SET pr_url=?, pr_state=?, updated_at=? WHERE id=?",
+            params![new_url, state, now(), task_id],
+        );
+        db::event(
+            &c,
+            Some(task_id),
+            None,
+            "pr_refreshed",
+            "system",
+            json!({"url": new_url, "state": state}),
+        );
+    }
+    Ok(json!({"url": new_url, "state": state, "number": v["number"].clone()}))
 }
 
 /// 并发额度：全局上限、单项目上限（settings 的 wip_global / wip_per_project；默认 2 / 1，上限 8）
