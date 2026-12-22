@@ -352,7 +352,7 @@ try {
     out.pagination = nav ? nav.querySelectorAll('.nav-item').length : 0;
     return out;
   });
-  if (polish.navCut > 2 || polish.navVcut > 2 || polish.titleOverlap || !polish.shadow || polish.stats !== 4 || polish.wbars !== 7 || !polish.clock || !polish.themeBtn || polish.pagination !== 9) {
+  if (polish.navCut > 2 || polish.navVcut > 2 || polish.titleOverlap || !polish.shadow || polish.stats !== 5 || polish.wbars !== 7 || !polish.clock || !polish.themeBtn || polish.pagination !== 9) {
     failed = true;
     report.push('精修体检 × ' + JSON.stringify(polish));
   } else {
@@ -850,19 +850,31 @@ try {
   await gotoPage('overview');
   await page.waitForTimeout(600);
   const insInd = await page.locator('.insight-card .ins-item').count();
-  if (insInd !== 5) throw new Error('总览执行洞察卡缺失：' + insInd);
+  if (insInd !== 4) throw new Error('总览执行洞察卡应为 4 项：' + insInd);
+  const statN = await page.locator('.stats .stat').count();
+  if (statN !== 5) throw new Error('总览统计卡应为 5 个：' + statN);
+  if (!(await page.locator('.stats .stat').filter({ hasText: '累计 tokens' }).count())) throw new Error('统计卡里缺少累计 tokens');
   const gapInfo = await page.evaluate(() => {
-    const gaps = [];
-    for (const col of document.querySelectorAll('.ov-main .ov-col')) {
-      const cards = [...col.children].map((e) => e.getBoundingClientRect());
-      for (let i = 1; i < cards.length; i++) gaps.push(Math.round(cards[i].top - cards[i - 1].bottom));
-    }
-    const cols = [...document.querySelectorAll('.ov-main .ov-col')].map((e) => e.getBoundingClientRect());
-    const hgap = cols.length > 1 ? Math.round(cols[1].left - cols[0].right) : 16;
-    return { gaps, hgap };
+    const r = (q) => document.querySelector(q)?.getBoundingClientRect() || null;
+    const stack = r('.ov-stack');
+    const act = r('.ov-main .act-card');
+    const ms = r('.ov-main .ms-card');
+    const ins = r('.ov-main .insight-card');
+    const fp = r('.ov-stack .fp-card');
+    if (!stack || !act || !ms || !ins) return { missing: true };
+    return {
+      stackVsAct: Math.round(Math.abs(stack.bottom - act.bottom)),
+      msVsInsTop: Math.round(Math.abs(ms.top - ins.top)),
+      msVsInsBottom: Math.round(Math.abs(ms.bottom - ins.bottom)),
+      gap1: Math.round(ms.top - stack.bottom),
+      gap2: Math.round(act.bottom - (fp ? fp.bottom + 16 : stack.bottom)),
+    };
   });
-  if (gapInfo.gaps.some((g) => g < 12)) throw new Error('指挥中心卡片纵向间距过小：' + gapInfo.gaps.join(','));
-  if (gapInfo.hgap < 12) throw new Error('指挥中心两列间距过小：' + gapInfo.hgap + 'px');
+  if (gapInfo.missing) throw new Error('指挥中心四宫格元素缺失');
+  for (const k of ['stackVsAct', 'msVsInsTop', 'msVsInsBottom']) {
+    if (gapInfo[k] > 2) throw new Error(`指挥中心对齐偏差 ${k}=${gapInfo[k]}px`);
+  }
+  if (gapInfo.gap1 < 12) throw new Error('指挥中心上下块间距过小：' + gapInfo.gap1 + 'px');
   await shot('12-overview-insights');
   report.push('执行洞察卡 ✓');
 

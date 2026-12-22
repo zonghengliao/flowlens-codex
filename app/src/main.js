@@ -27,6 +27,7 @@ const IC = {
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
   pulse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>',
   checkcircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.7 2.7L16 9.5"/></svg>',
+  tokens: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.8"/><path d="M15.3 5.1a5.8 5.8 0 1 1-6.6 9.8"/></svg>',
   brain: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4.5a3 3 0 0 0-3 3 3 3 0 0 0-2 4.8 3 3 0 0 0 2.2 4.6 3 3 0 0 0 5.8 1V5.5a2 2 0 0 0-3-1z"/><path d="M14.5 4.5a3 3 0 0 1 3 3 3 3 0 0 1 2 4.8 3 3 0 0 1-2.2 4.6 3 3 0 0 1-5.8 1"/></svg>',
   alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5L2.5 20h19L12 3.5z"/><path d="M12 10v4.5M12 17.5v.01"/></svg>',
   edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>',
@@ -476,15 +477,16 @@ function renderOverview() {
   const donutTotal = groups.reduce((a, g) => a + g.n, 0);
 
   const fpCard = fingerprintCard();
+  const ins = b.insights || {};
   const statsHtml = `
   <div class="stats">
     <div class="glass stat c1"><div class="v">${counts.running || 0}<small>/ ${b.wip_limit ?? 1} WIP</small></div><div class="k">${IC.pulse} 运行中</div></div>
     <div class="glass stat c2"><div class="v">${counts.review || 0}<small>个任务</small></div><div class="k">${IC.checkcircle} 待验收</div></div>
     <div class="glass stat c3"><div class="v">${b.done_today || 0}<small>个任务</small></div><div class="k">${IC.check} 今日完成</div></div>
     <div class="glass stat c4"><div class="v">${b.pending_memories || 0}<small>待审校</small></div><div class="k">${IC.brain} 候选记忆</div></div>
+    <div class="glass stat c5"><div class="v">${fmtNum(ins.tokens_total || 0)}<small>缓存 ${fmtNum(ins.tokens_cached || 0)}</small></div><div class="k">${IC.tokens} 累计 tokens</div></div>
   </div>`;
 
-  const ins = b.insights || {};
   const insightCard = `
   <div class="glass insight-card">
     <div class="card-head"><div class="card-title"><span class="dot"></span>执行洞察</div><span class="chip">累计 ${ins.runs_total || 0} 次运行</span></div>
@@ -492,7 +494,6 @@ function renderOverview() {
       <div class="ins-item"><b>${ins.verify_rate ?? 0}%</b><span>验证通过率（${ins.verify_ok || 0}/${ins.verify_total || 0}）</span></div>
       <div class="ins-item"><b>${ins.runs_total ? fmtDuration(ins.avg_duration_secs || 0) : '—'}</b><span>平均运行时长</span></div>
       <div class="ins-item"><b>${ins.self_fix_rounds || 0}</b><span>自修轮次</span></div>
-      <div class="ins-item"><b>${fmtNum(ins.tokens_total || 0)}</b><span>累计 tokens · 缓存 ${fmtNum(ins.tokens_cached || 0)}</span></div>
       <div class="ins-item"><b>${ins.approvals_auto || 0}</b><span>自动放行审批</span></div>
     </div>
   </div>`;
@@ -596,8 +597,10 @@ function renderOverview() {
     ${statsHtml}
     ${overviewAlerts()}
     <div class="ov-main">
-      <div class="ov-col">${runCard}${fpCard}${milestoneCard()}</div>
-      <div class="ov-col">${actCard}${insightCard}</div>
+      <div class="ov-stack">${runCard}${fpCard}</div>
+      ${actCard}
+      ${milestoneCard()}
+      ${insightCard}
     </div>
   </div>`;
 }
