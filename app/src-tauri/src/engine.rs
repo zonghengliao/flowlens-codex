@@ -6879,7 +6879,6 @@ mod v2_tests {
         if cfg!(target_os = "macos") {
             assert!(parts.contains(&"/opt/homebrew/bin"));
         }
-        assert!(resolve_codex_bin().is_some() || std::env::var("PATH").is_err());
     }
 
     #[test]

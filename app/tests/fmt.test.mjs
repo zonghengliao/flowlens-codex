@@ -41,7 +41,7 @@ test('relTimeStable 一分钟内不逐秒变化', () => {
   assert.equal(relTimeStable(0), '—');
 });
 
-test('groupBoard 合并 todo/ready 与 done/cancelled', () => {
+test('groupBoard 合并 todo/ready，已取消与已归档各自独立成列', () => {
   const cols = groupBoard([
     { id: 'a', status: 'todo' }, { id: 'b', status: 'ready' }, { id: 'c', status: 'running' },
     { id: 'd', status: 'review' }, { id: 'e', status: 'done' }, { id: 'f', status: 'cancelled' },
@@ -50,7 +50,8 @@ test('groupBoard 合并 todo/ready 与 done/cancelled', () => {
   assert.deepEqual(cols.todo.map((t) => t.id), ['a', 'b']);
   assert.equal(cols.running.length, 1);
   assert.equal(cols.review.length, 1);
-  assert.deepEqual(cols.done.map((t) => t.id), ['e', 'f']);
+  assert.deepEqual(cols.done.map((t) => t.id), ['e']);
+  assert.deepEqual(cols.cancelled.map((t) => t.id), ['f']);
   assert.equal(cols.blocked.length, 1);
 });
 
