@@ -1620,4 +1620,100 @@ mod tests {
             assert!(got.insert(id.clone()), "id 撞号: {id}");
         }
     }
+    #[test]
+    fn wip_limits_global_and_per_project() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        for r in [&repo_a, &repo_b] {
+            std::fs::create_dir_all(r).unwrap();
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(r)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git init 失败");
+        }
+        {
+            let c = eng.db.lock().unwrap();
+            for (id, name, repo) in [
+                ("pa", "项目甲", repo_a.to_str().unwrap()),
+                ("pb", "项目乙", repo_b.to_str().unwrap()),
+                ("pc", "项目丙共仓", repo_a.to_str().unwrap()),
+            ] {
+                c.execute(
+                    "INSERT INTO projects(id,name,repo_path,created_at) VALUES(?1,?2,?3,1)",
+                    rusqlite::params![id, name, repo],
+                )
+                .unwrap();
+            }
+            for (id, pid, title) in [
+                ("ta1", "pa", "甲一"),
+                ("ta2", "pa", "甲二"),
+                ("tb1", "pb", "乙一"),
+                ("tc1", "pc", "丙一"),
+            ] {
+                c.execute(
+                    "INSERT INTO tasks(id,project_id,title,status,created_at,role_id) VALUES(?1,?2,?3,'ready',1,(SELECT id FROM roles LIMIT 1))",
+                    rusqlite::params![id, pid, title],
+                )
+                .unwrap();
+            }
+        }
+        eng.update_settings(&json!({"wip_global": "2", "wip_per_project": "1"}))
+            .unwrap();
+        {
+            let c = eng.db.lock().unwrap();
+            assert_eq!(crate::engine::wip_limits(&c), (2, 1));
+        }
+        assert!(eng.update_settings(&json!({"wip_global": "0"})).is_err());
+        assert!(eng
+            .update_settings(&json!({"wip_per_project": "99"}))
+            .is_err());
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,status,started_at) VALUES('r1','ta1','running',1)",
+                [],
+            )
+            .unwrap();
+        }
+        // 同项目第二个 → 单项目上限挡住
+        let e = eng.can_dispatch("ta2").unwrap_err();
+        assert!(e.contains("单项目并发上限"), "实际：{e}");
+        // 另一项目可并行
+        assert!(
+            eng.can_dispatch("tb1").is_ok(),
+            "{:?}",
+            eng.can_dispatch("tb1")
+        );
+        // 共用同一仓库路径 → 文件集冲突，串行
+        let e = eng.can_dispatch("tc1").unwrap_err();
+        assert!(e.contains("文件集会冲突"), "实际：{e}");
+        // 全局额度用满（乙一也跑起来）→ 全局上限挡住第三个项目
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO projects(id,name,repo_path,created_at) VALUES('pd','项目丁',?1,1)",
+                rusqlite::params![dir.join("repo-d").to_str().unwrap()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO tasks(id,project_id,title,status,created_at,role_id) VALUES('td1','pd','丁一','ready',1,(SELECT id FROM roles LIMIT 1))",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,status,started_at) VALUES('r2','tb1','running',1)",
+                [],
+            )
+            .unwrap();
+        }
+        let e = eng.can_dispatch("td1").unwrap_err();
+        assert!(e.contains("全局并发上限"), "实际：{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

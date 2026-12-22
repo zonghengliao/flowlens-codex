@@ -174,6 +174,7 @@ fn main() {
             .reopen_task(&arg(&args, "--id").unwrap_or_default())
             .map(|_| json!({"ok": true}))
             .map_err(|e| format!("错误: {e}")),
+        "preflight" => eng.can_dispatch(&arg(&args, "--id").unwrap_or_default()),
         "dispatch" => {
             // 独立进程一退出，派发起的会话线程就跟着没了，任务会永远卡在 running。
             // 所以 CLI 的 dispatch 与 run 同义：派发并等到任务离开 running 再返回。
@@ -386,6 +387,8 @@ fn main() {
                 ("--data-dir", "data_dir"),
                 ("--codex-bin", "codex_bin"),
                 ("--codex-args", "codex_args"),
+                ("--wip-global", "wip_global"),
+                ("--wip-per-project", "wip_per_project"),
             ] {
                 if let Some(v) = arg(&args, flag) {
                     p[key] = json!(v);

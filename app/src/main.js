@@ -206,7 +206,7 @@ function renderChrome() {
   const run = b.active_run;
   setHtml('sideFoot', `
     <div><span class="live-dot ${run ? 'on' : ''}"></span>${run ? '引擎运行中' : '引擎待命'}</div>
-    <div>WIP 上限 <b>${b.wip_limit ?? 1}</b> · 自动派发 <b>${b.auto_dispatch ? '开' : '关'}</b></div>
+    <div>并发上限 全局 <b>${b.wip_global ?? 2}</b> · 单项目 <b>${b.wip_per_project ?? 1}</b> · 自动派发 <b>${b.auto_dispatch ? '开' : '关'}</b></div>
     <div class="sf-path" title="数据目录：${esc(b.data_dir || '')}">数据 <b>${esc(b.data_dir || '')}</b></div>`);
   setHtml('alertDock', renderApprovalAlert());
 }
@@ -560,7 +560,7 @@ function renderOverview() {
     runHtml = `
     <div class="run-info">
       <div class="run-title">引擎待命</div>
-      <div class="run-meta"><span class="chip lime">空闲</span><span class="chip">单并发调度中</span><span class="chip">WIP 上限 ${b.wip_limit ?? 1}</span></div>
+      <div class="run-meta"><span class="chip lime">空闲</span><span class="chip">并发 ${b.wip_global ?? 2} / 单项目 ${b.wip_per_project ?? 1}</span></div>
       ${readyNext ? `<div class="idle-next"><div class="next-card"><span>下一个可派发：<b>${esc(readyNext.title)}</b></span><button class="btn primary sm" data-act="dispatch" data-id="${esc(readyNext.id)}">${IC.send} 派发</button></div></div>` : `<div class="page-sub" style="margin-top:6px">当前项目没有待派发的任务，去 <a href="#" data-act="nav" data-page="board">任务看板</a> 建一个。</div>`}
     </div>`;
   }
@@ -1314,7 +1314,7 @@ async function submitForm(form) {
   } else if (f === 'chat') {
     await sendChat();
   } else if (f === 'settings') {
-    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false' };
+    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false', wip_global: g('wip_global'), wip_per_project: g('wip_per_project') };
     try {
       const r = await inv('update_settings', payload);
       S.settings = await inv('settings_info');
@@ -2023,7 +2023,7 @@ function renderSettings() {
           ${metaitem('日志目录', st.logs_dir)}
           ${metaitem('程序可执行文件', st.app_exe)}
           ${metaitem('程序所在目录', st.app_dir)}
-          ${metaitem('版本', `v${st.version} · WIP 上限 ${st.wip_limit}`)}
+          ${metaitem('版本', `v${st.version} · 并发 ${st.wip_global ?? 2}/${st.wip_per_project ?? 1}`)}
         </div>
         <div class="set-desc" style="margin-top:12px">备份策略：点按钮立即备份；此外应用启动时若距上次备份超过 20 小时会自动备一份。快照写到数据目录 <code>backups/</code>，只保留最近 10 份。</div>
         ${(st.backups || []).length ? `<div class="bk-list">${(st.backups || []).slice(0, 5).map((b) => `<div class="bk-row"><span class="mono">${esc(b.name)}</span><span>${fmtBytes(b.size)}</span><span>${esc(relTimeStable(b.mtime))}</span></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有备份文件。</div>'}
@@ -2062,11 +2062,16 @@ function renderSettings() {
       </div>
 
       <div class="set-card">
-        <h3>预算与预审</h3>
+        <h3>预算、并发与预审</h3>
         <div class="set-desc">每日 token 上限（所有项目合计，UTC 零点重置；0 = 不限制）。任务/项目级可在任务与项目里单独设。到 80% 预警一次，超限自动终止本次运行并阻塞。</div>
         <div class="set-grid" style="margin-top:12px">
           <div class="field"><label>每日 token 预算</label><input class="inp mono" name="daily_budget_tokens" value="${esc(st.daily_budget_tokens || '')}" placeholder="0" /></div>
           <div class="field"><label>今日已用</label><div class="path-box">${fmtNum(st.today_tokens || 0)} tokens</div></div>
+        </div>
+        <div class="set-desc" style="margin-top:12px">并发额度（1–8）：全局上限 = 同时在跑的任务数；单项目上限默认 1（同项目串行，避免工作区互踩）。占满时新任务自动排队；两个项目共用同一仓库路径时仍强制串行。</div>
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>全局并发上限</label><input class="inp mono" name="wip_global" value="${esc(st.wip_global || '2')}" placeholder="2" /></div>
+          <div class="field"><label>单项目并发上限</label><input class="inp mono" name="wip_per_project" value="${esc(st.wip_per_project || '1')}" placeholder="1" /></div>
         </div>
         <label class="check-line" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" name="auto_pre_review" ${st.auto_pre_review === 'true' ? 'checked' : ''}/> 进入待验收时自动跑 AI 预审</label>
         <div class="set-foot"><span class="grow"></span><button class="btn primary" type="submit">保存设置</button></div>

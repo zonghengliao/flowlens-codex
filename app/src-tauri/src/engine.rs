@@ -10,6 +10,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const WIP_LIMIT: usize = 1;
+/// 全局并发上限默认值（两个不同项目可并行；同项目仍串行）
+pub const DEFAULT_WIP_GLOBAL: usize = 2;
 
 /// C4：启动时应用待执行的恢复（restore.pending）：把当前库改名留底、删 WAL、拷入备份文件。
 /// 返回 {"ok":bool,"file":..,"expected":{表:行数}} 或错误说明；没有标记返回 None。
@@ -1811,10 +1813,24 @@ impl Engine {
                 "当前状态为 {status}，只有 todo / ready / blocked / cancelled 状态可派发"
             ));
         }
+        let (wip_global, wip_proj) = wip_limits(c);
         let active: i64 = c.query_row("SELECT COUNT(*) FROM task_runs WHERE status IN ('starting','running','waiting_approval','verifying')", [], |r| r.get(0)).unwrap_or(0);
-        if active as usize >= WIP_LIMIT {
+        if active as usize >= wip_global {
             return Err(format!(
-                "已有 {active} 个任务在运行（WIP 上限 {WIP_LIMIT}），等它结束再派"
+                "已有 {active} 个任务在运行（全局并发上限 {wip_global}），等它结束再派"
+            ));
+        }
+        let my_proj = t["project_id"].as_str().unwrap_or("");
+        let active_proj: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM task_runs r JOIN tasks tk ON tk.id=r.task_id WHERE r.status IN ('starting','running','waiting_approval','verifying') AND tk.project_id=?",
+                params![my_proj],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if active_proj as usize >= wip_proj {
+            return Err(format!(
+                "同项目已有 {active_proj} 个任务在运行（单项目并发上限 {wip_proj}），项目内保持串行，等它结束再派"
             ));
         }
         let pending_children: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE parent_id=? AND status!='done' AND status!='cancelled' AND deleted_at IS NULL", params![task_id], |r| r.get(0)).unwrap_or(0);
@@ -1850,6 +1866,18 @@ impl Engine {
         if dirty {
             return Err("项目主工作区有未提交改动或无法读取 git 状态；请先提交/清理主工作区再派发（任务在独立 worktree 里跑）".into());
         }
+        let shared_repo: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM task_runs r JOIN tasks tk ON tk.id=r.task_id JOIN projects p ON p.id=tk.project_id WHERE r.status IN ('starting','running','waiting_approval','verifying') AND p.repo_path=? AND p.id!=?",
+                params![repo, my_proj],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if shared_repo > 0 {
+            return Err(format!(
+                "有另一个项目正在同一个仓库路径 {repo} 上运行任务，文件集会冲突；等它结束再派"
+            ));
+        }
         let role = c
             .query_row(
                 "SELECT id,name,mission,rules_md,sandbox,approval_policy,budget_tokens,model FROM roles WHERE id=?",
@@ -1858,6 +1886,12 @@ impl Engine {
             )
             .map_err(|_| "角色不存在".to_string())?;
         Ok(json!({"task": t, "project": proj, "role": role}))
+    }
+
+    /// 派发前检查（状态、并发额度、依赖、仓库可用/干净/不与其他项目共仓），可在不真正派发的情况下调用
+    pub fn can_dispatch(&self, task_id: &str) -> Result<Value, String> {
+        let c = self.db.lock().unwrap();
+        self.preflight(&c, task_id)
     }
 
     pub fn dispatch(&self, task_id: &str) -> Result<String, String> {
@@ -2799,7 +2833,7 @@ impl Engine {
         }
     }
 
-    fn maybe_auto_dispatch(&self, project_id: &str) {
+    fn maybe_auto_dispatch(&self, _project_id: &str) {
         let auto = {
             let c = self.db.lock().unwrap();
             get_setting(&c, "auto_dispatch")
@@ -2809,34 +2843,48 @@ impl Engine {
         if !auto {
             return;
         }
-        let next: Option<String> = {
+        // 跨项目挑候选：有并发额度时两个项目各跑一个，额度满或冲突的自动跳过
+        let candidates: Vec<String> = {
             let c = self.db.lock().unwrap();
-            let mut st = match c.prepare("SELECT id FROM tasks WHERE project_id=? AND status IN ('ready','todo') AND deleted_at IS NULL ORDER BY CASE status WHEN 'ready' THEN 0 ELSE 1 END, sort ASC, created_at ASC") { Ok(s) => s, Err(_) => return };
-            let ids: Vec<String> = st
-                .query_map(params![project_id], |r| r.get::<_, String>(0))
+            let mut st = match c.prepare(
+                "SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.status IN ('ready','todo') AND t.deleted_at IS NULL AND p.deleted_at IS NULL ORDER BY CASE t.status WHEN 'ready' THEN 0 ELSE 1 END, t.sort ASC, t.created_at ASC",
+            ) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            st.query_map([], |r| r.get::<_, String>(0))
                 .ok()
                 .map(|it| it.flatten().collect())
-                .unwrap_or_default();
-            ids.into_iter().find(|id| self.preflight(&c, id).is_ok())
+                .unwrap_or_default()
         };
-        if let Some(id) = next {
-            let eng = self.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(800));
-                if let Err(e) = eng.dispatch(&id) {
-                    if let Ok(c) = eng.db.lock() {
-                        db::event(
-                            &c,
-                            Some(&id),
-                            None,
-                            "auto_dispatch_skip",
-                            "system",
-                            json!({"reason": e}),
-                        );
+        if candidates.is_empty() {
+            return;
+        }
+        let eng = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            for id in candidates {
+                match eng.dispatch(&id) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        // 并发额度满 / 共仓冲突：静默跳过，已记录在任务状态里，不当异常刷事件
+                        if e.contains("并发上限") || e.contains("文件集会冲突") {
+                            continue;
+                        }
+                        if let Ok(c) = eng.db.lock() {
+                            db::event(
+                                &c,
+                                Some(&id),
+                                None,
+                                "auto_dispatch_skip",
+                                "system",
+                                json!({"reason": e}),
+                            );
+                        }
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     // ---------- 人工操作 ----------
@@ -4891,6 +4939,19 @@ fn unlock_dependents(c: &Connection, finished_id: &str) -> Vec<String> {
     out
 }
 
+/// 并发额度：全局上限、单项目上限（settings 的 wip_global / wip_per_project；默认 2 / 1，上限 8）
+pub fn wip_limits(c: &Connection) -> (usize, usize) {
+    let parse = |k: &str, d: usize| {
+        get_setting_raw(c, k)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(d)
+    };
+    let g = parse("wip_global", DEFAULT_WIP_GLOBAL);
+    let p = parse("wip_per_project", WIP_LIMIT).min(g);
+    (g, p)
+}
+
 fn get_setting_raw(c: &Connection, key: &str) -> Option<String> {
     crate::db::get_setting(c, key).map(|x| x.trim().trim_matches('"').to_string())
 }
@@ -5470,7 +5531,9 @@ impl Engine {
             "codex_args_setting": setting_args,
             "codex_args_default": DEFAULT_CODEX_ARGS,
             "codex_args_env": std::env::var("FLC_CODEX_ARGS").unwrap_or_default(),
-            "wip_limit": WIP_LIMIT,
+            "wip_limit": wip_limits(&self.db.lock().unwrap()).0,
+            "wip_global": wip_limits(&self.db.lock().unwrap()).0,
+            "wip_per_project": wip_limits(&self.db.lock().unwrap()).1,
             "auto_dispatch": auto,
             "daily_budget_tokens": get_setting_raw(&self.db.lock().unwrap(), "daily_budget_tokens").unwrap_or_default(),
             "auto_pre_review": get_setting_raw(&self.db.lock().unwrap(), "auto_pre_review").unwrap_or_default(),
@@ -5524,6 +5587,8 @@ impl Engine {
                 "daily_budget_tokens",
                 "auto_pre_review",
                 "webhook_url",
+                "wip_global",
+                "wip_per_project",
             ] {
                 if let Some(v) = p.get(key).and_then(|x| x.as_str()) {
                     let t = v.trim();
@@ -5532,6 +5597,12 @@ impl Engine {
                     } else {
                         if key == "codex_bin" && codex_version_for(t) == "不可用" {
                             return Err(format!("找不到可执行的 codex：{t}"));
+                        }
+                        if key == "wip_global" || key == "wip_per_project" {
+                            match t.parse::<usize>() {
+                                Ok(n) if (1..=8).contains(&n) => {}
+                                _ => return Err(format!("并发上限要填 1–8 的整数：{t}")),
+                            }
                         }
                         // settings 表存裸字符串（与 auto_dispatch 一致）：读侧不剥引号
                         let _ = c.execute(
