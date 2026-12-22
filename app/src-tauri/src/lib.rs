@@ -108,6 +108,35 @@ fn apply_split(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn list_requirements(state: State<Engine>, payload: Value) -> Value {
+    state.list_requirements(&s(&payload, "project_id"))
+}
+#[tauri::command]
+fn upsert_requirement(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.upsert_requirement(&payload)
+}
+#[tauri::command]
+fn delete_requirement(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.delete_requirement(&s(&payload, "id"))
+}
+#[tauri::command]
+fn list_milestones(state: State<Engine>, payload: Value) -> Value {
+    state.list_milestones(&s(&payload, "project_id"))
+}
+#[tauri::command]
+fn upsert_milestone(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.upsert_milestone(&payload)
+}
+#[tauri::command]
+fn delete_milestone(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.delete_milestone(&s(&payload, "id"))
+}
+#[tauri::command]
+fn accept_ready_tasks(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.accept_ready_tasks(&s(&payload, "project_id"))
+}
+
+#[tauri::command]
 fn list_schedules(state: State<Engine>, payload: Value) -> Result<Value, String> {
     Ok(state.list_schedules(&s(&payload, "project_id")))
 }
@@ -485,6 +514,13 @@ pub fn run() {
             failure_fingerprints,
             decompose_task,
             apply_split,
+            list_requirements,
+            upsert_requirement,
+            delete_requirement,
+            list_milestones,
+            upsert_milestone,
+            delete_milestone,
+            accept_ready_tasks,
             list_schedules,
             upsert_schedule,
             delete_schedule,
@@ -708,6 +744,110 @@ mod tests {
         let adet = eng.task_detail(&aid).unwrap();
         assert_eq!(adet["dependents"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn milestone_progress_and_verdict_gate() {
+        let _g = serial();
+        let (eng, _dir) = mem_engine();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO projects(id,name,repo_path,default_branch,created_at,updated_at) VALUES('p1','proj','/tmp','main',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+        let pid = "p1";
+        let ms = eng
+            .upsert_milestone(&json!({"project_id": pid, "title": "M1"}))
+            .unwrap();
+        let ms_id = ms["id"].as_str().unwrap().to_string();
+        let req = eng
+            .upsert_requirement(&json!({"project_id": pid, "title": "需求A"}))
+            .unwrap();
+        let req_id = req["id"].as_str().unwrap().to_string();
+        let id1 = eng
+            .create_task(&json!({"project_id": pid, "title": "t1", "milestone_id": ms_id, "requirement_id": req_id}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let id2 = eng
+            .create_task(&json!({"project_id": pid, "title": "t2", "milestone_id": ms_id}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='done' WHERE id=?",
+                rusqlite::params![id1],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE tasks SET status='review', ai_verdict='pass' WHERE id=?",
+                rusqlite::params![id2],
+            )
+            .unwrap();
+        }
+        let m = eng.list_milestones(pid);
+        assert_eq!(m[0]["task_total"], 2, "里程碑应挂 2 个任务");
+        assert_eq!(m[0]["task_done"], 1, "应完成 1 个");
+        assert_eq!(m[0]["progress_pct"], 50, "进度应为 50%");
+        let r = eng.list_requirements(pid);
+        assert_eq!(r[0]["task_total"], 1, "需求应挂 1 个任务");
+        // AI 预审 fail：普通验收被拦，强制验收可过
+        let id3 = eng
+            .create_task(&json!({"project_id": pid, "title": "t3", "milestone_id": ms_id}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='review', ai_verdict='fail' WHERE id=?",
+                rusqlite::params![id3],
+            )
+            .unwrap();
+        }
+        assert!(
+            eng.review_task(&id3, true, "人工通过").is_err(),
+            "AI 预审判 fail 时普通验收应被拦"
+        );
+        // 批量验收：只收 pass，fail 的跳过
+        let res = eng.accept_ready_tasks(pid).unwrap();
+        assert_eq!(res["accepted_count"], 1, "批量验收应只通过 1 个");
+        assert_eq!(
+            res["skipped"].as_array().unwrap().len(),
+            1,
+            "fail 的应被跳过并给出原因"
+        );
+        assert_eq!(
+            eng.list_milestones(pid)[0]["task_done"],
+            2,
+            "批量验收后完成数应为 2"
+        );
+        eng.review_task_force(&id3, true, "强制通过", true).unwrap();
+        assert_eq!(
+            eng.list_milestones(pid)[0]["task_done"],
+            3,
+            "强制验收后完成数应为 3"
+        );
+        eng.delete_milestone(&ms_id).unwrap();
+        assert_eq!(
+            eng.list_milestones(pid).as_array().unwrap().len(),
+            0,
+            "删除后里程碑列表为空"
+        );
+        eng.delete_requirement(&req_id).unwrap();
+        assert_eq!(
+            eng.list_requirements(pid).as_array().unwrap().len(),
+            0,
+            "删除后需求列表为空"
+        );
     }
 
     #[test]

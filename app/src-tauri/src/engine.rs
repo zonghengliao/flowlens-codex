@@ -746,7 +746,7 @@ impl Engine {
                    (SELECT status FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run_status,
                    (SELECT started_at FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run_started,
                    (SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_tokens,
-                   t.archived_at
+                   t.archived_at, t.milestone_id, t.requirement_id, COALESCE(t.ai_verdict,'')
                    FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.project_id=?1 AND t.deleted_at IS NULL ORDER BY COALESCE(t.parent_id,''), t.sort ASC, t.created_at ASC";
         if let Ok(mut st) = c.prepare(sql) {
             if let Ok(rows) = st.query_map(params![project_id], |r| {
@@ -764,12 +764,203 @@ impl Engine {
                     "last_run": r.get::<_, Option<String>>(19).ok().flatten(), "last_run_status": r.get::<_, Option<String>>(20).ok().flatten(),
                     "last_run_started": r.get::<_, Option<i64>>(21).ok().flatten(), "last_tokens": r.get::<_, i64>(22).unwrap_or(0),
                     "archived_at": r.get::<_, Option<i64>>(23).ok().flatten(),
+                    "milestone_id": r.get::<_, Option<String>>(24).ok().flatten(),
+                    "requirement_id": r.get::<_, Option<String>>(25).ok().flatten(),
+                    "ai_verdict": db::row_str(r,26),
                 }))
             }) {
                 for x in rows.flatten() { out.push(x); }
             }
         }
         json!(out)
+    }
+
+    // ---- D1：需求与里程碑 ----
+    pub fn list_requirements(&self, project_id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        let sql = "SELECT r.id,r.project_id,r.title,r.content,r.priority,r.status,r.created_at,
+                   (SELECT COUNT(*) FROM tasks t WHERE t.requirement_id=r.id AND t.deleted_at IS NULL),
+                   (SELECT COUNT(*) FROM tasks t WHERE t.requirement_id=r.id AND t.deleted_at IS NULL AND t.status='done')
+                   FROM requirements r WHERE r.project_id=?1 AND r.deleted_at IS NULL ORDER BY r.created_at ASC";
+        if let Ok(mut st) = c.prepare(sql) {
+            if let Ok(rows) = st.query_map(params![project_id], |r| {
+                Ok(json!({
+                    "id": db::row_str(r,0), "project_id": db::row_str(r,1), "title": db::row_str(r,2),
+                    "content": db::row_str(r,3), "priority": db::row_str(r,4), "status": db::row_str(r,5),
+                    "created_at": r.get::<_, i64>(6).unwrap_or(0),
+                    "task_total": r.get::<_, i64>(7).unwrap_or(0), "task_done": r.get::<_, i64>(8).unwrap_or(0),
+                }))
+            }) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn upsert_requirement(&self, p: &Value) -> Result<Value, String> {
+        let project_id = p.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+        let title = p
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return Err("需求标题不能为空".into());
+        }
+        let c = self.db.lock().unwrap();
+        let id = p
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let t = now();
+        if let Some(ref id) = id {
+            let n = c.execute(
+                "UPDATE requirements SET title=?,content=COALESCE(?,content),priority=COALESCE(NULLIF(?,''),priority),status=COALESCE(NULLIF(?,''),status),updated_at=? WHERE id=? AND deleted_at IS NULL",
+                params![title, p.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    p.get("priority").and_then(|v| v.as_str()).unwrap_or(""),
+                    p.get("status").and_then(|v| v.as_str()).unwrap_or(""), t, id],
+            ).map_err(|e| format!("更新需求失败: {e}"))?;
+            if n == 0 {
+                return Err("需求不存在".into());
+            }
+            return Ok(json!({"ok": true, "id": id}));
+        }
+        if project_id.is_empty() {
+            return Err("缺少项目".into());
+        }
+        let id = new_id("req");
+        c.execute(
+            "INSERT INTO requirements(id,project_id,title,content,priority,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            params![id, project_id, title, p.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("priority").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("P2"),
+                p.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("open"), t, t],
+        ).map_err(|e| format!("创建需求失败: {e}"))?;
+        Ok(json!({"ok": true, "id": id}))
+    }
+
+    pub fn delete_requirement(&self, id: &str) -> Result<Value, String> {
+        let c = self.db.lock().unwrap();
+        let t = now();
+        c.execute(
+            "UPDATE requirements SET deleted_at=?,updated_at=? WHERE id=?",
+            params![t, t, id],
+        )
+        .map_err(|e| format!("删除需求失败: {e}"))?;
+        c.execute(
+            "UPDATE tasks SET requirement_id=NULL,updated_at=? WHERE requirement_id=?",
+            params![t, id],
+        )
+        .ok();
+        Ok(json!({"ok": true}))
+    }
+
+    pub fn list_milestones(&self, project_id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        let sql = "SELECT m.id,m.project_id,m.title,m.due_at,m.status,m.created_at,
+                   (SELECT COUNT(*) FROM tasks t WHERE t.milestone_id=m.id AND t.deleted_at IS NULL AND t.status<>'cancelled'),
+                   (SELECT COUNT(*) FROM tasks t WHERE t.milestone_id=m.id AND t.deleted_at IS NULL AND t.status='done'),
+                   (SELECT COUNT(*) FROM tasks t WHERE t.milestone_id=m.id AND t.deleted_at IS NULL AND t.status='blocked')
+                   FROM milestones m WHERE m.project_id=?1 AND m.deleted_at IS NULL ORDER BY COALESCE(m.due_at, 9999999999) ASC, m.created_at ASC";
+        if let Ok(mut st) = c.prepare(sql) {
+            if let Ok(rows) = st.query_map(params![project_id], |r| {
+                let total: i64 = r.get::<_, i64>(6).unwrap_or(0);
+                let done: i64 = r.get::<_, i64>(7).unwrap_or(0);
+                let pct = if total > 0 { (done * 100 / total) as i64 } else { 0 };
+                Ok(json!({
+                    "id": db::row_str(r,0), "project_id": db::row_str(r,1), "title": db::row_str(r,2),
+                    "due_at": r.get::<_, Option<i64>>(3).ok().flatten(), "status": db::row_str(r,4),
+                    "created_at": r.get::<_, i64>(5).unwrap_or(0),
+                    "task_total": total, "task_done": done, "task_blocked": r.get::<_, i64>(8).unwrap_or(0),
+                    "progress_pct": pct,
+                }))
+            }) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!(out)
+    }
+
+    pub fn upsert_milestone(&self, p: &Value) -> Result<Value, String> {
+        let project_id = p.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+        let title = p
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return Err("里程碑标题不能为空".into());
+        }
+        let c = self.db.lock().unwrap();
+        let id = p
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let t = now();
+        if let Some(ref id) = id {
+            let n = c.execute(
+                "UPDATE milestones SET title=?,due_at=COALESCE(?,due_at),status=COALESCE(NULLIF(?,''),status),updated_at=? WHERE id=? AND deleted_at IS NULL",
+                params![title, p.get("due_at").and_then(|v| v.as_i64()),
+                    p.get("status").and_then(|v| v.as_str()).unwrap_or(""), t, id],
+            ).map_err(|e| format!("更新里程碑失败: {e}"))?;
+            if n == 0 {
+                return Err("里程碑不存在".into());
+            }
+            return Ok(json!({"ok": true, "id": id}));
+        }
+        if project_id.is_empty() {
+            return Err("缺少项目".into());
+        }
+        let id = new_id("ms");
+        c.execute(
+            "INSERT INTO milestones(id,project_id,title,due_at,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            params![id, project_id, title, p.get("due_at").and_then(|v| v.as_i64()),
+                p.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("open"), t, t],
+        ).map_err(|e| format!("创建里程碑失败: {e}"))?;
+        Ok(json!({"ok": true, "id": id}))
+    }
+
+    pub fn delete_milestone(&self, id: &str) -> Result<Value, String> {
+        let c = self.db.lock().unwrap();
+        let t = now();
+        c.execute(
+            "UPDATE milestones SET deleted_at=?,updated_at=? WHERE id=?",
+            params![t, t, id],
+        )
+        .map_err(|e| format!("删除里程碑失败: {e}"))?;
+        c.execute(
+            "UPDATE tasks SET milestone_id=NULL,updated_at=? WHERE milestone_id=?",
+            params![t, id],
+        )
+        .ok();
+        Ok(json!({"ok": true}))
+    }
+
+    /// 批量验收：把项目里 review 状态、且 AI 预审不是 fail 的任务逐个验收通过；fail 的跳过
+    pub fn accept_ready_tasks(&self, project_id: &str) -> Result<Value, String> {
+        let ids: Vec<String> = {
+            let c = self.db.lock().unwrap();
+            let mut st = c.prepare("SELECT id FROM tasks WHERE project_id=? AND deleted_at IS NULL AND status='review' ORDER BY sort ASC, created_at ASC").map_err(|e| e.to_string())?;
+            let v: Vec<String> = st
+                .query_map(params![project_id], |r| r.get::<_, String>(0))
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+            v
+        };
+        let mut accepted: Vec<String> = Vec::new();
+        let mut skipped: Vec<Value> = Vec::new();
+        for id in ids {
+            match self.review_task_force(&id, true, "批量验收（AI 预审通过）", false) {
+                Ok(()) => accepted.push(id),
+                Err(e) => skipped.push(json!({"id": id, "reason": e})),
+            }
+        }
+        Ok(json!({"accepted": accepted, "accepted_count": accepted.len(), "skipped": skipped}))
     }
 
     pub fn create_task(&self, p: &Value) -> Result<Value, String> {
@@ -804,7 +995,7 @@ impl Engine {
             .filter(|s| ["todo", "ready"].contains(s))
             .unwrap_or("todo");
         c.execute(
-            "INSERT INTO tasks(id,project_id,parent_id,title,status,role_id,spec_md,acceptance_json,verify_cmd,budget_tokens,sort,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(id,project_id,parent_id,title,status,role_id,spec_md,acceptance_json,verify_cmd,budget_tokens,sort,created_at,updated_at,milestone_id,requirement_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![id, project_id,
                 p.get("parent_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
                 title, status,
@@ -814,7 +1005,9 @@ impl Engine {
                 p.get("verify_cmd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
                 p.get("budget_tokens").and_then(|v| v.as_i64()),
                 p.get("sort").and_then(|v| v.as_i64()).unwrap_or(0),
-                now(), now()],
+                now(), now(),
+                p.get("milestone_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+                p.get("requirement_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())],
         ).map_err(|e| format!("创建任务失败: {e}"))?;
         save_deps(&c, &id, p.get("depends_on"));
         db::event(
@@ -916,6 +1109,12 @@ impl Engine {
         if p.get("role_id").is_some() {
             fields.push("role_id");
         }
+        if p.get("milestone_id").is_some() {
+            fields.push("milestone_id");
+        }
+        if p.get("requirement_id").is_some() {
+            fields.push("requirement_id");
+        }
         if fields.is_empty() {
             return Err("没有要修改的字段".into());
         }
@@ -927,6 +1126,22 @@ impl Engine {
             params![title, spec, acceptance, verify, role, p.get("budget_tokens").and_then(|v| v.as_i64()), now(), id],
         )
         .map_err(|e| format!("保存失败: {e}"))?;
+        for (key, col) in [
+            ("milestone_id", "milestone_id"),
+            ("requirement_id", "requirement_id"),
+        ] {
+            if let Some(v) = p.get(key) {
+                let val = v
+                    .as_str()
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty());
+                c.execute(
+                    &format!("UPDATE tasks SET {col}=?,updated_at=? WHERE id=?"),
+                    params![val, now(), id],
+                )
+                .map_err(|e| format!("保存{col}失败: {e}"))?;
+            }
+        }
         if p.get("depends_on").is_some() {
             save_deps(&c, id, p.get("depends_on"));
         }
@@ -2788,6 +3003,18 @@ impl Engine {
         if status != "review" {
             return Err(format!("当前状态为 {status}，只有 review 状态可验收"));
         }
+        if pass && !force {
+            let verdict: String = c
+                .query_row(
+                    "SELECT COALESCE(ai_verdict,'') FROM tasks WHERE id=?",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            if verdict == "fail" {
+                return Err("AI 预审结论为 fail，修正后重跑预审，或使用强制验收".into());
+            }
+        }
         if pass {
             // 验收通过时把任务分支合回项目默认分支：否则成果只留在 codex/xxx 分支上，
             // 用户以为做完了、主仓库里却什么都没变。
@@ -4131,6 +4358,16 @@ impl Engine {
             "INSERT INTO artifacts(id,project_id,task_id,run_id,kind,title,path_or_url,meta_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
             params![aid, project_id, task_id, rusqlite::types::Null, "ai_review", "AI 预审", "", parsed.to_string(), now()],
         ).ok();
+        let verdict = parsed
+            .get("verdict")
+            .and_then(|v| v.as_str())
+            .unwrap_or("warn")
+            .to_string();
+        c.execute(
+            "UPDATE tasks SET ai_verdict=?,updated_at=? WHERE id=?",
+            params![verdict, now(), task_id],
+        )
+        .ok();
         db::event(
             &c,
             Some(task_id),

@@ -76,6 +76,13 @@ function invokeMap(cmd, p = {}) {
     case 'app_bootstrap': return cli(['bootstrap']);
     case 'run_due_schedules': return cli(['run-schedules']);
     case 'list_schedules': return cli(['schedule-list', ...opt('--project', p.project_id)]);
+    case 'list_milestones': return cli(['milestone-list', ...opt('--project', p.project_id)]);
+    case 'upsert_milestone': return cli(['milestone-upsert', ...opt('--project', p.project_id), ...opt('--title', p.title), ...opt('--due', p.due_at)]);
+    case 'delete_milestone': return cli(['milestone-delete', ...opt('--id', p.id)]);
+    case 'list_requirements': return cli(['requirement-list', ...opt('--project', p.project_id)]);
+    case 'upsert_requirement': return cli(['requirement-upsert', ...opt('--project', p.project_id), ...opt('--title', p.title)]);
+    case 'delete_requirement': return cli(['requirement-delete', ...opt('--id', p.id)]);
+    case 'accept_ready_tasks': return cli(['accept-ready', ...opt('--project', p.project_id)]);
     case 'upsert_schedule': return cli(['schedule-upsert', ...opt('--id', p.id), ...opt('--project', p.project_id), ...opt('--kind', p.kind), ...opt('--time', p.time_of_day), ...opt('--name', p.name), ...opt('--goal', p.goal), '--enabled', p.enabled === false ? '0' : '1', '--night', p.night_only ? '1' : '0']);
     case 'delete_schedule': return cli(['schedule-delete', '--id', s(p.id)]);
     case 'restore_status': return cli(['restore-status']);

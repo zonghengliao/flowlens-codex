@@ -26,6 +26,7 @@
 
   --line: rgba(136, 146, 166, 0.24);
   --line-2: rgba(136, 146, 166, 0.14);
+  --border: var(--line-2);
   --line-strong: rgba(136, 146, 166, 0.38);
   --hairline: rgba(255, 255, 255, 0.72);
 
@@ -757,6 +758,15 @@ details .prose { margin-top: 8px; background: var(--well); border-radius: 14px; 
 .need-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
 .need-acts { flex: none; display: flex; align-items: center; gap: 6px; }
 .card-tools { display: flex; align-items: center; gap: 6px; flex: none; }
+.ms-card { padding: 16px 18px 12px; margin-bottom: 18px; }
+.ms-row { padding: 11px 0; border-top: 1px dashed var(--border); }
+.ms-row:first-of-type { border-top: 0; padding-top: 6px; }
+.ms-top { display: flex; align-items: center; gap: 8px; }
+.ms-top b { font-size: 13px; font-weight: 600; color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ms-meta { font-size: 11.5px; color: var(--muted); margin-left: auto; font-variant-numeric: tabular-nums; }
+.ms-pct { font-size: 12px; font-weight: 650; color: var(--accent); min-width: 38px; text-align: right; font-variant-numeric: tabular-nums; }
+.ms-bar { height: 5px; border-radius: 4px; background: var(--well); overflow: hidden; margin-top: 8px; box-shadow: var(--sh-in-sm); }
+.ms-bar i { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
 .fp-card { padding: 16px 18px 8px; margin-top: 16px; margin-bottom: 18px; }
 .fp-card .card-head { margin-bottom: 4px; }
 .fp-row { padding: 10px 0; border-top: 1px dashed var(--border); font-size: 12px; }

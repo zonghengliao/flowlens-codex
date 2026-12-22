@@ -124,6 +124,8 @@ async function refreshPageData() {
   if (S.page === 'settings') { try { S.lastRestore = await inv('restore_status'); } catch { S.lastRestore = null; } }
   if (S.projectId) {
     try { S.alertsData = await inv('alerts', { project_id: S.projectId }); } catch { S.alertsData = S.alertsData || { alerts: [] }; }
+    try { S.milestones = await inv('list_milestones', { project_id: S.projectId }); } catch { S.milestones = S.milestones || []; }
+    try { S.requirements = await inv('list_requirements', { project_id: S.projectId }); } catch { S.requirements = S.requirements || []; }
     if (S.page === 'overview') { try { S.fingerprints = await inv('failure_fingerprints', { project_id: S.projectId }); } catch { S.fingerprints = S.fingerprints || { clusters: [] }; } }
   }
   if (S.page === 'board') {
@@ -448,6 +450,13 @@ function overviewAlerts() {
     ${list.map((a) => `<div class="need-row"><span class="need-ico">!</span><div class="need-main"><div class="need-title">${esc(a.title || a.task_id)}</div><div class="need-sub">${label[a.type] || a.type} · 已持续 ${a.minutes} 分钟</div></div><div class="need-acts"><button class="btn ghost sm" data-act="ack-alert" data-key="${esc(a.key || '')}">忽略</button><button class="btn sm" data-act="open-task" data-id="${esc(a.task_id)}">查看</button></div></div>`).join('')}</div>`;
 }
 
+function milestoneCard() {
+  const ms = S.milestones || [];
+  if (!ms.length) return '';
+  return `<div class="glass ms-card"><div class="card-head"><div class="card-title"><span class="dot"></span>里程碑</div><div class="card-tools"><button class="btn ghost sm" data-act="new-milestone">新建里程碑</button></div></div>
+    ${ms.map((m) => `<div class="ms-row"><div class="ms-top"><b>${esc(m.title)}</b>${m.due_at ? `<span class="chip">${esc(new Date(m.due_at * 1000).toLocaleDateString('zh-CN'))}</span>` : ''}<span class="ms-meta">${m.task_done}/${m.task_total} 完成${m.task_blocked ? ` · ${m.task_blocked} 阻塞` : ''}</span><span class="ms-pct">${m.progress_pct}%</span><button class="btn ghost sm danger-text" data-act="del-milestone" data-id="${esc(m.id)}">删除</button></div><div class="ms-bar"><i style="width:${m.progress_pct}%"></i></div></div>`).join('')}</div>`;
+}
+
 function fingerprintCard() {
   const cs = (S.fingerprints && S.fingerprints.clusters) || [];
   if (!cs.length) return '';
@@ -579,6 +588,7 @@ function renderOverview() {
       <div><h1 class="page-title">指挥<span class="grad">中心</span></h1><div class="page-sub">${esc(p?.description || '盯着引擎、批着审批、验收成果')}</div></div>
       <div class="head-actions">
         <label class="toggle" title="一个任务验收通过后自动派发下一个可派发任务"><input type="checkbox" id="autoToggle" ${b.auto_dispatch ? 'checked' : ''}/><span class="sw"></span>自动派发</label>
+        ${(S.tasks || []).some((t) => t.status === 'review') ? `<button class="btn" data-act="accept-ready">批量验收</button>` : ''}
         <button class="btn primary" data-act="new-task">${IC.plus} 新建任务</button>
       </div>
     </div>
@@ -586,6 +596,7 @@ function renderOverview() {
     ${statsHtml}
     ${overviewAlerts()}
   ${fpCard}
+    ${milestoneCard()}
     ${insightCard}
     <div class="ov-grid">${runCard}${actCard}</div>
   </div>`;
@@ -1145,6 +1156,7 @@ function openTaskModal(parentId = '', opts = {}) {
       <div class="field"><label>角色</label><select class="inp" name="role_id">${roleOpts}</select></div>
     </div>
     <div class="field"><label>前置任务 <span class="hint">可选，可多选；前置全部完成后本任务自动从待办转就绪</span></label><select class="inp" name="depends_on" multiple size="4">${(S.tasks || []).filter((t) => t.id !== src.id && t.project_id === S.projectId).map((t) => `<option value="${esc(t.id)}" ${(deps0 || []).includes(t.id) ? 'selected' : ''}>${esc(t.title)}（${esc((STATUS[t.status] && STATUS[t.status].label) || t.status)}）</option>`).join('')}</select></div>
+    <div class="form-row"><div class="field"><label>里程碑 <span class="hint">可选</span></label><select class="inp" name="milestone_id"><option value="">（无）</option>${(S.milestones || []).map((m) => `<option value="${esc(m.id)}" ${src.milestone_id === m.id ? 'selected' : ''}>${esc(m.title)}</option>`).join('')}</select></div><div class="field"><label>需求 <span class="hint">可选</span></label><select class="inp" name="requirement_id"><option value="">（无）</option>${(S.requirements || []).map((r) => `<option value="${esc(r.id)}" ${src.requirement_id === r.id ? 'selected' : ''}>${esc(r.title)}</option>`).join('')}</select></div></div>
     <div class="field"><label>任务简报</label><textarea class="inp" name="spec_md" rows="4" placeholder="背景、要改什么、约束…">${esc(src.spec_md || '')}</textarea></div>
     <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3" placeholder="构建通过&#10;单测全绿&#10;页面可打开">${esc(acc)}</textarea></div>
     <div class="form-row">
@@ -1255,15 +1267,21 @@ async function submitForm(form) {
   } else if (f === 'task') {
     const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
     if (form.dataset.id) {
-      await inv('update_task', { id: form.dataset.id, title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, depends_on: Array.from(form.querySelector('[name="depends_on"]').selectedOptions).map((o) => o.value) });
+      await inv('update_task', { id: form.dataset.id, milestone_id: g('milestone_id'), requirement_id: g('requirement_id'), title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, depends_on: Array.from(form.querySelector('[name="depends_on"]').selectedOptions).map((o) => o.value) });
       closeModal(); toast('任务已更新', 'ok');
       S.detail = await inv('task_detail', { task_id: form.dataset.id }).catch(() => S.detail);
       await tick();
     } else {
-      await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, depends_on: Array.from(form.querySelector('[name="depends_on"]')?.selectedOptions || []).map((o) => o.value), status: g('status') });
+      await inv('create_task', { project_id: S.projectId, milestone_id: g('milestone_id'), requirement_id: g('requirement_id'), title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, depends_on: Array.from(form.querySelector('[name="depends_on"]')?.selectedOptions || []).map((o) => o.value), status: g('status') });
       closeModal(); toast('任务已创建', 'ok');
       await tick();
     }
+  } else if (f === 'milestone') {
+    const due = g('due') ? Math.floor(new Date(g('due') + 'T00:00:00').getTime() / 1000) : null;
+    await inv('upsert_milestone', { project_id: S.projectId, title: g('title'), due_at: due });
+    closeModal(); toast('里程碑已创建', 'ok');
+    S.milestones = await inv('list_milestones', { project_id: S.projectId });
+    renderMain();
   } else if (f === 'template') {
     const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
     const r = await inv('add_template', { name: g('name'), title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd') });
@@ -1325,6 +1343,29 @@ async function act(name, el, ev) {
     }
     case 'open-path': {
       try { await inv('open_path', { kind: el.dataset.kind || 'data' }); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'new-milestone': {
+      openModal(`<form class="modal" data-form="milestone"><h3>新建里程碑</h3><div class="msub">里程碑把一批任务归成一段交付目标，卡片上自动汇总完成进度。</div>
+        <div class="field"><label>标题</label><input class="inp" name="title" placeholder="例如：v1.0 交付" required /></div>
+        <div class="field"><label>截止日期 <span class="hint">可选</span></label><input class="inp" type="date" name="due" /></div>
+        <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">创建</button></div></form>`);
+      break;
+    }
+    case 'del-milestone': {
+      try {
+        await inv('delete_milestone', { id });
+        S.milestones = await inv('list_milestones', { project_id: S.projectId });
+        renderMain(); toast('里程碑已删除', 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'accept-ready': {
+      try {
+        const r = await inv('accept_ready_tasks', { project_id: S.projectId });
+        toast(`已验收 ${r.accepted_count || 0} 个${(r.skipped || []).length ? `，跳过 ${r.skipped.length} 个（AI 预审未过）` : ''}`, 'ok');
+        await tick();
+      } catch (e) { toast(String(e.message || e), 'err'); }
       break;
     }
     case 'chat-new': {

@@ -246,7 +246,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|e| format!("升级任务表失败: {e}"))?;
     }
     // 旧库升级：运行基线提交（用于 diff 审阅）、项目预算
-    let adds: [(&str, &str, &str); 3] = [
+    let adds: [(&str, &str, &str); 6] = [
         (
             "task_runs",
             "base_commit",
@@ -261,6 +261,21 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             "schedules",
             "night_only",
             "ALTER TABLE schedules ADD COLUMN night_only INTEGER DEFAULT 0",
+        ),
+        (
+            "tasks",
+            "milestone_id",
+            "ALTER TABLE tasks ADD COLUMN milestone_id TEXT",
+        ),
+        (
+            "tasks",
+            "requirement_id",
+            "ALTER TABLE tasks ADD COLUMN requirement_id TEXT",
+        ),
+        (
+            "tasks",
+            "ai_verdict",
+            "ALTER TABLE tasks ADD COLUMN ai_verdict TEXT",
         ),
     ];
     for (tbl, col, ddl) in adds {
@@ -406,6 +421,18 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_conv ON chat_messages(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS requirements (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+  content TEXT DEFAULT '', priority TEXT DEFAULT 'P2', status TEXT DEFAULT 'open',
+  created_at INTEGER NOT NULL, updated_at INTEGER, deleted_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS milestones (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+  due_at INTEGER, status TEXT DEFAULT 'open',
+  created_at INTEGER NOT NULL, updated_at INTEGER, deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_req_proj ON requirements(project_id);
+CREATE INDEX IF NOT EXISTS idx_ms_proj ON milestones(project_id);
 "#;
 
 pub fn seed(conn: &Connection) -> Result<(), String> {

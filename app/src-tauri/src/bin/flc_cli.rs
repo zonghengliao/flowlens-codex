@@ -96,6 +96,8 @@ fn main() {
                 "verify_cmd": arg(&args, "--verify").unwrap_or_default(),
                 "parent_id": arg(&args, "--parent").unwrap_or_default(),
                 "status": arg(&args, "--status").unwrap_or_else(|| "todo".into()),
+                "milestone_id": arg(&args, "--milestone").unwrap_or_default(),
+                "requirement_id": arg(&args, "--requirement").unwrap_or_default(),
             }))
         }
         "task-list" => Ok(eng.tasks(&arg(&args, "--project").unwrap_or_default())),
@@ -304,6 +306,26 @@ fn main() {
         "diagnose" => eng.diagnose_task(&arg(&args, "--id").unwrap_or_default()),
         "decompose" => eng.decompose_task(&arg(&args, "--id").unwrap_or_default()),
         "run-schedules" => eng.run_due_schedules(),
+        "requirement-list" => Ok(eng.list_requirements(&arg(&args, "--project").unwrap_or_default())),
+        "requirement-upsert" => eng.upsert_requirement(&json!({
+            "id": arg(&args, "--id"),
+            "project_id": arg(&args, "--project").unwrap_or_default(),
+            "title": arg(&args, "--title").unwrap_or_default(),
+            "content": arg(&args, "--content").unwrap_or_default(),
+            "priority": arg(&args, "--priority"),
+            "status": arg(&args, "--status"),
+        })),
+        "requirement-delete" => eng.delete_requirement(&arg(&args, "--id").unwrap_or_default()),
+        "milestone-list" => Ok(eng.list_milestones(&arg(&args, "--project").unwrap_or_default())),
+        "milestone-upsert" => eng.upsert_milestone(&json!({
+            "id": arg(&args, "--id"),
+            "project_id": arg(&args, "--project").unwrap_or_default(),
+            "title": arg(&args, "--title").unwrap_or_default(),
+            "due_at": arg(&args, "--due").and_then(|x| x.parse::<i64>().ok()),
+            "status": arg(&args, "--status"),
+        })),
+        "milestone-delete" => eng.delete_milestone(&arg(&args, "--id").unwrap_or_default()),
+        "accept-ready" => eng.accept_ready_tasks(&arg(&args, "--project").unwrap_or_default()),
         "schedule-list" => Ok(eng.list_schedules(&arg(&args, "--project").unwrap_or_default())),
         "schedule-upsert" => eng.upsert_schedule(&json!({
             "id": arg(&args, "--id"),
@@ -392,7 +414,7 @@ fn main() {
             "text": arg(&args, "--text").unwrap_or_default(),
         })),
         _ => {
-            println!("用法：flc-cli <bootstrap|project-add|project-list|project-update|project-delete|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|import-memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs|settings|settings-set|open-path|conv-add|conv-list|conv-delete|chat-list|chat-add|chat-send> [参数]");
+            println!("用法：flc-cli <bootstrap|project-add|project-list|project-update|project-delete|roles|task-add|task-list|task|dispatch|run|run-auto|wait|interrupt|approve|approvals|review|cancel|memory-add|memories|import-memories|memory-status|handoff-memory|activity|audit|auto-dispatch|runs|settings|settings-set|open-path|conv-add|conv-list|conv-delete|chat-list|chat-add|chat-send|schedule-list|schedule-upsert|schedule-delete|ack|export-report|restore-status|schedule-restore|requirement-list|requirement-upsert|requirement-delete|milestone-list|milestone-upsert|milestone-delete|accept-ready> [参数]");
             return;
         }
     };
