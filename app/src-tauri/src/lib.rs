@@ -1,4 +1,5 @@
 // FlowLens Codex · Tauri 入口与 IPC 命令
+pub mod board;
 pub mod codex;
 pub mod db;
 pub mod engine;
@@ -1902,6 +1903,62 @@ mod tests {
         }
         let rep2 = eng.eval_report("pp");
         assert_eq!(rep2["pass"], 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn readonly_board_serves_get_only_with_token() {
+        use std::io::{Read, Write};
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO projects(id,name,repo_path,created_at) VALUES('bp','看板项目','/tmp',1)",
+                [],
+            )
+            .unwrap();
+        }
+        let r = eng
+            .update_settings(&serde_json::json!({
+                "readonly_board": "1", "readonly_port": "18937", "readonly_token": "t0ken"
+            }))
+            .unwrap();
+        assert_eq!(r["board_port"], 18937, "板端口未起: {r}");
+        let req = |raw: &str| -> String {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", 18937)).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            buf
+        };
+        // 无 token → 401
+        let r1 = req("GET /api/summary HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(r1.starts_with("HTTP/1.1 401"), "{r1}");
+        // 带 token → 200 且含项目数
+        let r2 = req("GET /api/summary?token=t0ken HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(
+            r2.starts_with("HTTP/1.1 200") && r2.contains("\"projects\":1"),
+            "{r2}"
+        );
+        // 任务接口与首页
+        let r3 = req("GET /api/tasks HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t0ken\r\n\r\n");
+        assert!(r3.starts_with("HTTP/1.1 200") && r3.contains("[]"), "{r3}");
+        let r4 = req("GET /?token=t0ken HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(
+            r4.starts_with("HTTP/1.1 200") && r4.contains("只读看板"),
+            "{r4}"
+        );
+        // 写方法被拒
+        let r5 =
+            req("POST /api/summary?token=t0ken HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+        assert!(r5.starts_with("HTTP/1.1 405"), "{r5}");
+        // 关闭开关后端口释放
+        let r6 = eng
+            .update_settings(&serde_json::json!({"readonly_board": "0"}))
+            .unwrap();
+        assert!(r6["board_port"].is_null(), "{r6}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(std::net::TcpStream::connect(("127.0.0.1", 18937)).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

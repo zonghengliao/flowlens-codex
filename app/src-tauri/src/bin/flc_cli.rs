@@ -449,6 +449,9 @@ fn main() {
                 ("--wip-global", "wip_global"),
                 ("--wip-per-project", "wip_per_project"),
                 ("--webhook-url", "webhook_url"),
+                ("--readonly-board", "readonly_board"),
+                ("--readonly-port", "readonly_port"),
+                ("--readonly-token", "readonly_token"),
             ] {
                 if let Some(v) = arg(&args, flag) {
                     p[key] = json!(v);
