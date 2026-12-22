@@ -371,6 +371,21 @@ fn main() {
             &eng.db,
             &arg(&args, "--id").unwrap_or_default(),
         ),
+        "perf" => Ok(eng.performance()),
+        "eval-case-list" => Ok(eng.eval_cases()),
+        "eval-case-add" => eng.eval_add_case(&json!({
+            "name": arg(&args, "--name").unwrap_or_default(),
+            "title": arg(&args, "--title").unwrap_or_default(),
+            "spec_md": arg(&args, "--spec").unwrap_or_default(),
+            "acceptance": arg(&args, "--acceptance").unwrap_or_default(),
+            "verify_cmd": arg(&args, "--verify").unwrap_or_default(),
+            "role_id": arg(&args, "--role").unwrap_or_else(|| "role-dev".into()),
+        })),
+        "eval-run" => eng.eval_run(
+            &arg(&args, "--project").unwrap_or_default(),
+            &arg(&args, "--model").unwrap_or_default(),
+        ),
+        "eval-report" => Ok(eng.eval_report(&arg(&args, "--project").unwrap_or_default())),
         "schedule-list" => Ok(eng.list_schedules(&arg(&args, "--project").unwrap_or_default())),
         "schedule-upsert" => eng.upsert_schedule(&json!({
             "id": arg(&args, "--id"),

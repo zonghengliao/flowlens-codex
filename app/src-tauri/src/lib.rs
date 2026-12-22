@@ -246,6 +246,31 @@ fn pr_refresh_task(state: State<Engine>, payload: Value) -> Result<Value, String
 }
 
 #[tauri::command]
+fn performance(state: State<Engine>) -> Value {
+    state.performance()
+}
+
+#[tauri::command]
+fn eval_cases(state: State<Engine>) -> Value {
+    state.eval_cases()
+}
+
+#[tauri::command]
+fn eval_add_case(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.eval_add_case(&payload)
+}
+
+#[tauri::command]
+fn eval_run(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.eval_run(&s(&payload, "project_id"), &s(&payload, "model"))
+}
+
+#[tauri::command]
+fn eval_report(state: State<Engine>, payload: Value) -> Value {
+    state.eval_report(&s(&payload, "project_id"))
+}
+
+#[tauri::command]
 fn review_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.review_task_force(
         &s(&payload, "task_id"),
@@ -542,6 +567,11 @@ pub fn run() {
             export_report,
             pr_create_task,
             pr_refresh_task,
+            performance,
+            eval_cases,
+            eval_add_case,
+            eval_run,
+            eval_report,
             restore_status,
             schedule_restore,
             restart_app,
@@ -1778,6 +1808,100 @@ mod tests {
         // 没有 PR 时刷新 → 明确提示
         let e3 = crate::engine::pr_refresh(&eng.db, &tid).unwrap_err();
         assert!(e3.contains("先点"), "刷新应提示: {e3}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn performance_and_routing_and_eval_harness() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO projects(id,name,repo_path,created_at) VALUES('pp','绩效项目','/tmp',1)",
+                [],
+            )
+            .unwrap();
+        }
+        let t = eng
+            .create_task(&serde_json::json!({"project_id":"pp","title":"绩效任务一","role_id":"role-dev","status":"done"}))
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        {
+            let c = eng.db.lock().unwrap();
+            // 两条 run：model-a 成功、model-b 失败
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,ended_at,model,tokens_in,tokens_out) VALUES('ra',?1,1,'t','/tmp','b1','succeeded',100,160,'model-a',1000,200)",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,ended_at,model) VALUES('rb',?1,2,'t','/tmp','b2','failed',200,230,'model-b')",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO task_events(task_id,run_id,kind,actor,payload_json,at) VALUES(?1,'ra','self_fix','codex','{}',150)",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+        }
+        let perf = eng.performance();
+        assert_eq!(perf["runs_total"], 2, "应有 2 条运行: {perf}");
+        assert_eq!(perf["passed"], 1);
+        assert_eq!(perf["empty"], false);
+        let models = perf["by_model"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        let ma = models.iter().find(|m| m["model"] == "model-a").unwrap();
+        assert_eq!(ma["tokens"]["in"], 1000);
+        assert_eq!(ma["avg_duration_secs"], 60);
+        let roles = perf["by_role"].as_array().unwrap();
+        assert_eq!(roles[0]["name"], "开发工程师");
+        assert_eq!(roles[0]["self_fix"], 1);
+        assert_eq!(perf["by_project"][0]["name"], "绩效项目");
+
+        // 路由：默认关闭；开启后选通过率高的 model-a
+        assert_eq!(
+            crate::engine::route_model_for_template(&eng.db.lock().unwrap(), "tpl-x"),
+            None
+        );
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO settings(key,value_json,updated_at) VALUES('route_by_perf','1',1) ON CONFLICT(key) DO UPDATE SET value_json='1'",
+                [],
+            )
+            .ok();
+            c.execute(
+                "UPDATE tasks SET template_id='tpl-x' WHERE id=?1",
+                rusqlite::params![tid],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            crate::engine::route_model_for_template(&eng.db.lock().unwrap(), "tpl-x"),
+            Some("model-a".to_string())
+        );
+
+        // 评测 harness：用例 → 派评测任务 → 报告待跑 → 置 done 后通过
+        eng.eval_add_case(&serde_json::json!({"name":"c1","title":"基础用例","spec_md":"做点事","acceptance":"a|b"}))
+            .unwrap();
+        assert_eq!(eng.eval_cases().as_array().unwrap().len(), 1);
+        let r = eng.eval_run("pp", "model-a").unwrap();
+        assert_eq!(r["count"], 1);
+        let rep = eng.eval_report("pp");
+        assert_eq!(rep["pending"], 1);
+        assert!(rep["items"][0]["case"] == "c1");
+        let etid = rep["items"][0]["task_id"].as_str().unwrap().to_string();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='done' WHERE id=?1",
+                rusqlite::params![etid],
+            )
+            .unwrap();
+        }
+        let rep2 = eng.eval_report("pp");
+        assert_eq!(rep2["pass"], 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

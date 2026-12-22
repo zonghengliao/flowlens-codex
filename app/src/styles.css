@@ -925,3 +925,16 @@ details .prose { margin-top: 8px; background: var(--well); border-radius: 14px; 
 
 .diag-list { margin:6px 0 0; padding-left:18px; font-size:12.5px; color:var(--fg-2); }
 .diag-list li { margin:2px 0; }
+
+/* 绩效页 */
+.pf-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.pf-kpi { padding: 12px 14px; }
+.pf-kpi .k { font-size: 11px; color: var(--ink-3); margin-bottom: 4px; }
+.pf-kpi .v { font-size: 20px; font-weight: 600; }
+.pf-card { padding: 14px 16px; margin-bottom: 12px; }
+.pf-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pf-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.pf-tbl th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.pf-tbl td { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.pf-link { color: var(--accent); cursor: pointer; text-decoration: underline; }
+@media (max-width: 1100px) { .pf-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } .pf-two { grid-template-columns: 1fr; } }

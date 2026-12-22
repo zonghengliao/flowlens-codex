@@ -1819,9 +1819,9 @@ impl Engine {
     fn preflight(&self, c: &Connection, task_id: &str) -> Result<Value, String> {
         let t = c
             .query_row(
-                "SELECT t.id,t.project_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.parent_id FROM tasks t WHERE t.id=? AND t.deleted_at IS NULL",
+                "SELECT t.id,t.project_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.parent_id,COALESCE(t.model_override,''),COALESCE(t.template_id,'') FROM tasks t WHERE t.id=? AND t.deleted_at IS NULL",
                 params![task_id],
-                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "title": db::row_str(r,2), "status": db::row_str(r,3), "role_id": db::row_str(r,4), "spec_md": db::row_str(r,5), "acceptance": db::row_json(r,6, json!([])), "verify_cmd": r.get::<_, Option<String>>(7).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(8).ok().flatten(), "parent_id": r.get::<_, Option<String>>(9).ok().flatten()})),
+                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "title": db::row_str(r,2), "status": db::row_str(r,3), "role_id": db::row_str(r,4), "spec_md": db::row_str(r,5), "acceptance": db::row_json(r,6, json!([])), "verify_cmd": r.get::<_, Option<String>>(7).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(8).ok().flatten(), "parent_id": r.get::<_, Option<String>>(9).ok().flatten(), "model_override": db::row_str(r,10), "template_id": db::row_str(r,11)})),
             )
             .map_err(|_| "任务不存在".to_string())?;
         let status = t["status"].as_str().unwrap_or("");
@@ -1924,8 +1924,18 @@ impl Engine {
     }
 
     pub fn dispatch(&self, task_id: &str) -> Result<String, String> {
-        let (bin, extra_args) = self.codex_launch();
-        let (pre, attempt, run_id, wt, branch, thread_prompt, dev_instructions, _pack_id) = {
+        let (bin, mut extra_args) = self.codex_launch();
+        let (
+            pre,
+            attempt,
+            run_id,
+            wt,
+            branch,
+            thread_prompt,
+            dev_instructions,
+            _pack_id,
+            _eff_model,
+        ) = {
             let c = self.db.lock().unwrap();
             let pre = self.preflight(&c, task_id)?;
             let attempt: i64 = c
@@ -1939,6 +1949,47 @@ impl Engine {
             let proj = &pre["project"];
             let task = &pre["task"];
             let role = &pre["role"];
+            // 模型解析：任务指定 > 按模板历史绩效路由 > 全局 codex 参数
+            let mut eff_model = task["model_override"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tpl = task["template_id"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if eff_model.is_empty() && !tpl.is_empty() {
+                if let Some(best) = route_model_for_template(&c, &tpl) {
+                    eff_model = best;
+                }
+            }
+            if !eff_model.is_empty() {
+                // 去掉参数里已有的 `-c model=...`，换成任务模型
+                let mut cleaned: Vec<String> = Vec::new();
+                let mut skip = false;
+                for a in extra_args.iter() {
+                    if skip {
+                        skip = false;
+                        continue;
+                    }
+                    if a == "-c" {
+                        cleaned.push(a.clone());
+                        continue;
+                    }
+                    if a.starts_with("model=") {
+                        if cleaned.last().map(|x| x == "-c").unwrap_or(false) {
+                            cleaned.pop();
+                        }
+                        continue;
+                    }
+                    cleaned.push(a.clone());
+                }
+                cleaned.push("-c".to_string());
+                cleaned.push(format!("model={eff_model}"));
+                extra_args = cleaned;
+            }
             let repo = Path::new(proj["repo_path"].as_str().unwrap_or(""));
             let wt = db::data_dir()
                 .join("worktrees")
@@ -2022,11 +2073,13 @@ impl Engine {
                 json!({"attempt": attempt, "branch": branch, "worktree": wt.to_string_lossy(), "role": role["name"]}),
             );
             c.execute(
-                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,context_pack_id,provider,owner_pid,base_commit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![run_id, task_id, attempt, "app-server", wt.to_string_lossy().to_string(), branch, "starting", now(), pack_id, "codex", std::process::id() as i64, base_commit],
+                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,context_pack_id,provider,owner_pid,base_commit,model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![run_id, task_id, attempt, "app-server", wt.to_string_lossy().to_string(), branch, "starting", now(), pack_id, "codex", std::process::id() as i64, base_commit, eff_model],
             ).map_err(|e| format!("写入 run 失败: {e}"))?;
             c.execute("UPDATE tasks SET status='running', started_at=?, updated_at=?, blocker_reason=NULL WHERE id=?", params![now(), now(), task_id]).ok();
-            (pre, attempt, run_id, wt, branch, prompt, dev, pack_id)
+            (
+                pre, attempt, run_id, wt, branch, prompt, dev, pack_id, eff_model,
+            )
         };
         emit(
             &self.app,
@@ -5934,6 +5987,376 @@ impl Engine {
         c.query_row("SELECT COALESCE(SUM(tokens_in+tokens_out),0) FROM task_runs WHERE COALESCE(started_at,0) >= ?", params![day_start], |r| r.get(0)).unwrap_or(0)
     }
 
+    /// 按模板历史绩效选择模型：仅在设置 route_by_perf=1 时生效；无历史数据返回 None。
+    pub fn performance(&self) -> Value {
+        use std::collections::HashMap;
+        #[derive(Default, Clone)]
+        struct Acc {
+            runs: i64,
+            passed: i64,
+            failed: i64,
+            tin: i64,
+            tout: i64,
+            tcached: i64,
+            cost: f64,
+            dur_sum: f64,
+            dur_n: i64,
+            self_fix: i64,
+        }
+        impl Acc {
+            fn add(&mut self, o: &Acc) {
+                self.runs += o.runs;
+                self.passed += o.passed;
+                self.failed += o.failed;
+                self.tin += o.tin;
+                self.tout += o.tout;
+                self.tcached += o.tcached;
+                self.cost += o.cost;
+                self.dur_sum += o.dur_sum;
+                self.dur_n += o.dur_n;
+                self.self_fix += o.self_fix;
+            }
+            fn to_json(&self, extra: Vec<(&str, Value)>) -> Value {
+                let mut m = serde_json::Map::new();
+                for (k, v) in extra {
+                    m.insert(k.to_string(), v);
+                }
+                m.insert("runs".into(), json!(self.runs));
+                m.insert("passed".into(), json!(self.passed));
+                m.insert("failed".into(), json!(self.failed));
+                m.insert(
+                    "pass_rate".into(),
+                    json!(if self.runs > 0 {
+                        (self.passed as f64 / self.runs as f64 * 1000.0).round() / 10.0
+                    } else {
+                        0.0
+                    }),
+                );
+                m.insert(
+                    "tokens".into(),
+                    json!({"in": self.tin, "out": self.tout, "cached": self.tcached, "total": self.tin + self.tout}),
+                );
+                m.insert(
+                    "cost_usd".into(),
+                    json!((self.cost * 10000.0).round() / 10000.0),
+                );
+                m.insert(
+                    "avg_duration_secs".into(),
+                    json!(if self.dur_n > 0 {
+                        (self.dur_sum / self.dur_n as f64).round() as i64
+                    } else {
+                        0
+                    }),
+                );
+                m.insert("self_fix".into(), json!(self.self_fix));
+                Value::Object(m)
+            }
+        }
+        let c = self.db.lock().unwrap();
+        // 单价表：设置 model_prices = {"模型":{"in":每百万输入美元,"out":每百万输出美元,"cached":每百万缓存美元}}
+        let prices: Value = get_setting(&c, "model_prices")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(json!({}));
+        let role_names: HashMap<String, String> = c
+            .prepare("SELECT id,name FROM roles")
+            .ok()
+            .map(|mut st| {
+                st.query_map([], |r| Ok((db::row_str(r, 0), db::row_str(r, 1))))
+                    .ok()
+                    .map(|it| it.filter_map(|x| x.ok()).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let proj_names: HashMap<String, String> = c
+            .prepare("SELECT id,name FROM projects")
+            .ok()
+            .map(|mut st| {
+                st.query_map([], |r| Ok((db::row_str(r, 0), db::row_str(r, 1))))
+                    .ok()
+                    .map(|it| it.filter_map(|x| x.ok()).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let mut by_role: HashMap<String, Acc> = HashMap::new();
+        let mut by_model: HashMap<String, Acc> = HashMap::new();
+        let mut by_proj: HashMap<String, Acc> = HashMap::new();
+        let mut by_tpl: HashMap<(String, String), Acc> = HashMap::new();
+        let mut total = Acc::default();
+        let mut st = match c.prepare(
+            "SELECT COALESCE(NULLIF(r.model,''),''), COALESCE(t.role_id,''), COALESCE(t.project_id,''), COALESCE(t.template_id,''), COALESCE(r.status,''), COALESCE(r.tokens_in,0), COALESCE(r.tokens_out,0), COALESCE(r.tokens_cached,0), COALESCE(r.cost_usd,0.0), COALESCE(r.started_at,0), COALESCE(r.ended_at,0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.deleted_at IS NULL",
+        ) {
+            Ok(x) => x,
+            Err(e) => return json!({"error": e.to_string(), "empty": true, "runs_total": 0}),
+        };
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    db::row_str(r, 0),
+                    db::row_str(r, 1),
+                    db::row_str(r, 2),
+                    db::row_str(r, 3),
+                    db::row_str(r, 4),
+                    r.get::<_, i64>(5).unwrap_or(0),
+                    r.get::<_, i64>(6).unwrap_or(0),
+                    r.get::<_, i64>(7).unwrap_or(0),
+                    r.get::<_, f64>(8).unwrap_or(0.0),
+                    r.get::<_, i64>(9).unwrap_or(0),
+                    r.get::<_, i64>(10).unwrap_or(0),
+                ))
+            })
+            .ok();
+        if let Some(it) = rows {
+            for row in it.filter_map(|x| x.ok()) {
+                let (model, role_id, proj_id, tpl, status, tin, tout, tcached, cost, t0, t1) = row;
+                let mut a = Acc {
+                    runs: 1,
+                    passed: if status == "succeeded" { 1 } else { 0 },
+                    failed: if ["failed", "cancelled", "blocked"].contains(&status.as_str()) {
+                        1
+                    } else {
+                        0
+                    },
+                    tin,
+                    tout,
+                    tcached,
+                    cost,
+                    dur_sum: if t1 > t0 { (t1 - t0) as f64 } else { 0.0 },
+                    dur_n: if t1 > t0 { 1 } else { 0 },
+                    self_fix: 0,
+                };
+                if a.cost <= 0.0 {
+                    if let Some(pr) = prices.get(&model) {
+                        let pin = pr.get("in").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let pout = pr.get("out").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let pc = pr.get("cached").and_then(|v| v.as_f64()).unwrap_or(pin);
+                        a.cost = (tin as f64 * pin + tout as f64 * pout + tcached as f64 * pc)
+                            / 1_000_000.0;
+                    }
+                }
+                total.add(&a);
+                by_role.entry(role_id.clone()).or_default().add(&a);
+                by_model
+                    .entry(if model.is_empty() {
+                        "(未记录)".to_string()
+                    } else {
+                        model.clone()
+                    })
+                    .or_default()
+                    .add(&a);
+                by_proj.entry(proj_id.clone()).or_default().add(&a);
+                if !tpl.is_empty() {
+                    by_tpl
+                        .entry((
+                            tpl.clone(),
+                            if model.is_empty() {
+                                "(未记录)".to_string()
+                            } else {
+                                model.clone()
+                            },
+                        ))
+                        .or_default()
+                        .add(&a);
+                }
+            }
+        }
+        // 自修轮次：task_events.kind='self_fix' 按任务归属统计到角色 / 项目
+        if let Ok(mut st2) = c.prepare(
+            "SELECT COALESCE(t.role_id,''), COALESCE(t.project_id,''), COUNT(*) FROM task_events e JOIN tasks t ON t.id=e.task_id WHERE e.kind='self_fix' AND t.deleted_at IS NULL GROUP BY 1,2",
+        ) {
+            if let Ok(it) = st2.query_map([], |r| {
+                Ok((db::row_str(r, 0), db::row_str(r, 1), r.get::<_, i64>(2).unwrap_or(0)))
+            }) {
+                for (rid, pid, n) in it.filter_map(|x| x.ok()) {
+                    by_role.entry(rid).or_default().self_fix += n;
+                    by_proj.entry(pid).or_default().self_fix += n;
+                    total.self_fix += n;
+                }
+            }
+        }
+        let fmt =
+            |map: HashMap<String, Acc>, name: &HashMap<String, String>, key: &str| -> Vec<Value> {
+                let mut v: Vec<(String, Acc)> = map.into_iter().collect();
+                v.sort_by(|a, b| b.1.runs.cmp(&a.1.runs).then(a.0.cmp(&b.0)));
+                v.into_iter()
+                    .map(|(k, a)| {
+                        let label = name.get(&k).cloned().unwrap_or_else(|| k.clone());
+                        a.to_json(vec![(key, json!(k)), ("name", json!(label))])
+                    })
+                    .collect()
+            };
+        let mut ab: Vec<Value> = by_tpl
+            .into_iter()
+            .map(|((tpl, model), a)| {
+                a.to_json(vec![("template_id", json!(tpl)), ("model", json!(model))])
+            })
+            .collect();
+        ab.sort_by(|a, b| {
+            a["template_id"]
+                .as_str()
+                .cmp(&b["template_id"].as_str())
+                .then(
+                    b["pass_rate"]
+                        .as_f64()
+                        .partial_cmp(&a["pass_rate"].as_f64())
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+        });
+        let mut out = total.to_json(vec![]);
+        let runs_total = total.runs;
+        out["runs_total"] = json!(runs_total);
+        out["empty"] = json!(runs_total == 0);
+        out["by_role"] = json!(fmt(by_role, &role_names, "role_id"));
+        out["by_model"] = json!(fmt(by_model, &HashMap::new(), "model"));
+        out["by_project"] = json!(fmt(by_proj, &proj_names, "project_id"));
+        out["ab"] = json!(ab);
+        out["route_by_perf"] = json!(get_setting(&c, "route_by_perf")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false));
+        out
+    }
+
+    /// 评测用例列表
+    pub fn eval_cases(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT id,name,title,spec_md,acceptance_json,COALESCE(verify_cmd,''),role_id,created_at FROM eval_cases ORDER BY created_at DESC",
+        ) {
+            if let Ok(it) = st.query_map([], |r| {
+                Ok(json!({
+                    "id": db::row_str(r,0), "name": db::row_str(r,1), "title": db::row_str(r,2),
+                    "spec_md": db::row_str(r,3), "acceptance": db::row_json(r,4, json!([])),
+                    "verify_cmd": db::row_str(r,5), "role_id": db::row_str(r,6), "created_at": r.get::<_, i64>(7).unwrap_or(0)
+                }))
+            }) {
+                for x in it.filter_map(|x| x.ok()) {
+                    out.push(x);
+                }
+            }
+        }
+        json!(out)
+    }
+
+    /// 新增评测用例
+    pub fn eval_add_case(&self, p: &Value) -> Result<Value, String> {
+        let name = p["name"].as_str().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err("评测用例需要 name".to_string());
+        }
+        let title = p["title"].as_str().unwrap_or(&name).trim().to_string();
+        let spec = p["spec_md"].as_str().unwrap_or("").to_string();
+        let acc = match &p["acceptance"] {
+            Value::Array(a) => serde_json::to_string(a).unwrap_or_else(|_| "[]".into()),
+            Value::String(s) if !s.trim().is_empty() => {
+                serde_json::to_string(&s.split('|').collect::<Vec<_>>())
+                    .unwrap_or_else(|_| "[]".into())
+            }
+            _ => "[]".to_string(),
+        };
+        let verify = p["verify_cmd"].as_str().unwrap_or("").to_string();
+        let role = p["role_id"].as_str().unwrap_or("role-dev").to_string();
+        let id = new_id("evc");
+        let c = self.db.lock().unwrap();
+        let dup: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM eval_cases WHERE name=?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if dup > 0 {
+            return Err(format!("评测用例 {name} 已存在"));
+        }
+        c.execute(
+            "INSERT INTO eval_cases(id,name,title,spec_md,acceptance_json,verify_cmd,role_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            params![id, name, title, spec, acc, verify, role, now()],
+        )
+        .map_err(|e| format!("写入评测用例失败: {e}"))?;
+        Ok(json!({"id": id, "name": name}))
+    }
+
+    /// 对固定用例集 × 指定模型建一批评测任务（ready，由正常派发消费）
+    pub fn eval_run(&self, project_id: &str, model: &str) -> Result<Value, String> {
+        if project_id.trim().is_empty() {
+            return Err("需要 --project".to_string());
+        }
+        if model.trim().is_empty() {
+            return Err("需要 --model".to_string());
+        }
+        let cases = self.eval_cases();
+        let arr = cases.as_array().cloned().unwrap_or_default();
+        if arr.is_empty() {
+            return Err("还没有评测用例，先用 eval-case-add 添加".to_string());
+        }
+        let mut ids = Vec::new();
+        for case in arr {
+            let title = format!("[评测:{}] {}", model, case["title"].as_str().unwrap_or(""));
+            let t = self.create_task(&json!({
+                "project_id": project_id,
+                "title": title,
+                "spec_md": case["spec_md"].clone(),
+                "acceptance": case["acceptance"].clone(),
+                "role_id": case["role_id"].as_str().unwrap_or("role-dev"),
+                "verify_cmd": case["verify_cmd"].as_str().unwrap_or(""),
+                "status": "ready",
+            }))?;
+            let tid = t["id"].as_str().unwrap_or("").to_string();
+            if !tid.is_empty() {
+                let c = self.db.lock().unwrap();
+                let tpl = format!("eval:{}", case["name"].as_str().unwrap_or(""));
+                c.execute(
+                    "UPDATE tasks SET template_id=?2, model_override=?3 WHERE id=?1",
+                    params![tid, tpl, model],
+                )
+                .ok();
+                ids.push(tid);
+            }
+        }
+        Ok(json!({"model": model, "tasks": ids, "count": ids.len()}))
+    }
+
+    /// 评测报告：固定用例在各模型上的通过/失败/待跑清单
+    pub fn eval_report(&self, project_id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut items = Vec::new();
+        let mut pass = 0i64;
+        let mut fail = 0i64;
+        let mut pending = 0i64;
+        let sql = "SELECT id, COALESCE(template_id,''), COALESCE(model_override,''), status, COALESCE(verify_cmd,'') FROM tasks WHERE template_id LIKE 'eval:%' AND deleted_at IS NULL AND (?1='' OR project_id=?1) ORDER BY created_at DESC";
+        if let Ok(mut st) = c.prepare(sql) {
+            if let Ok(it) = st.query_map(params![project_id], |r| {
+                Ok((
+                    db::row_str(r, 0),
+                    db::row_str(r, 1),
+                    db::row_str(r, 2),
+                    db::row_str(r, 3),
+                    db::row_str(r, 4),
+                ))
+            }) {
+                for (id, tpl, model, status, verify) in it.filter_map(|x| x.ok()) {
+                    let verdict = if status == "done" {
+                        pass += 1;
+                        "pass"
+                    } else if ["blocked", "failed", "cancelled"].contains(&status.as_str()) {
+                        fail += 1;
+                        "fail"
+                    } else {
+                        pending += 1;
+                        "pending"
+                    };
+                    items.push(json!({
+                        "task_id": id, "case": tpl.trim_start_matches("eval:"), "model": model,
+                        "status": status, "verdict": verdict, "verify_cmd": verify
+                    }));
+                }
+            }
+        }
+        json!({
+            "total": items.len(), "pass": pass, "fail": fail, "pending": pending,
+            "empty": items.is_empty(), "items": items
+        })
+    }
+
     pub fn auto_dispatch(&self) -> bool {
         let c = self.db.lock().unwrap();
         get_setting(&c, "auto_dispatch")
@@ -6738,4 +7161,43 @@ mod v2_tests {
         let reason = verification_failure_reason(&json!(1), "false", "  \n\t\n");
         assert_eq!(reason, "验证命令未通过（exit 1）：false");
     }
+}
+
+/// 按模板历史运行结果选模型：route_by_perf=1 时取同模板通过率最高（并列取运行数少的）的模型。
+pub fn route_model_for_template(c: &rusqlite::Connection, tpl: &str) -> Option<String> {
+    let on = get_setting(c, "route_by_perf")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    if !on || tpl.is_empty() {
+        return None;
+    }
+    let mut st = c
+        .prepare(
+            "SELECT r.model, COUNT(*), SUM(CASE WHEN r.status='succeeded' THEN 1 ELSE 0 END) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.template_id=?1 AND r.model<>'' AND t.deleted_at IS NULL AND r.status IN ('succeeded','failed','cancelled') GROUP BY 1",
+        )
+        .ok()?;
+    let it = st
+        .query_map(params![tpl], |r| {
+            Ok((
+                db::row_str(r, 0),
+                r.get::<_, i64>(1).unwrap_or(0),
+                r.get::<_, i64>(2).unwrap_or(0),
+            ))
+        })
+        .ok()?;
+    let mut best: Option<(String, f64, i64)> = None;
+    for (m, n, ok) in it.filter_map(|x| x.ok()) {
+        if n <= 0 {
+            continue;
+        }
+        let rate = ok as f64 / n as f64;
+        let better = match &best {
+            None => true,
+            Some((_, br, bn)) => rate > *br + 1e-9 || ((rate - *br).abs() < 1e-9 && n < *bn),
+        };
+        if better {
+            best = Some((m, rate, n));
+        }
+    }
+    best.map(|b| b.0)
 }

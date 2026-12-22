@@ -18,6 +18,7 @@ const IC = {
   memory: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="7.5" ry="3"/><path d="M4.5 5.5v6c0 1.65 3.35 3 7.5 3s7.5-1.35 7.5-3v-6"/><path d="M4.5 11.5v6c0 1.65 3.35 3 7.5 3s7.5-1.35 7.5-3v-6"/></svg>',
   roles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.4"/><path d="M2.8 20c.6-3.4 3.1-5.2 6.2-5.2s5.6 1.8 6.2 5.2"/><circle cx="17" cy="9" r="2.6"/><path d="M16.2 14.9c2.6.2 4.4 1.6 5 4.1"/></svg>',
   activity: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.2-6 4.2 12 2.4-6H21"/></svg>',
+  perf: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
   plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
   send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></svg>',
@@ -48,12 +49,13 @@ const NAV = [
   { id: 'memory', label: '记忆', icon: IC.memory, badge: 'memories' },
   { id: 'roles', label: '角色', icon: IC.roles },
   { id: 'activity', label: '活动', icon: IC.activity },
+  { id: 'perf', label: '绩效', icon: IC.perf },
   { id: 'settings', label: '设置', icon: IC.settings, sep: true },
 ];
 
 const S = {
   boot: null, projects: [], projectId: null, roles: [], page: 'overview',
-  tasks: [], approvals: [], memories: [], activity: [], runs: [],
+  tasks: [], approvals: [], memories: [], activity: [], runs: [], perf: null, evalReport: null,
   memFilter: 'candidate', memQ: '', boardQ: '', boardRole: '',
   drawerId: null, drawerTab: 'overview', detail: null,
   activeDetail: null, live: { runId: null, text: '' },
@@ -120,6 +122,7 @@ async function refreshPageData() {
   if (S.page === 'projects') S.projects = await inv('list_projects');
   if (S.page === 'roles') S.roles = await inv('list_roles');
   if (S.page === 'activity') S.activity = await inv('recent_activity', { limit: 100 });
+  if (S.page === 'perf') { try { S.perf = await inv('performance'); S.evalReport = await inv('eval_report', { project_id: S.projectId || '' }); } catch { S.perf = S.perf || { empty: true }; } }
   if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 100 });
   if (S.page === 'settings' && S.projectId) { try { S.schedules = await inv('list_schedules', { project_id: S.projectId }); } catch { S.schedules = S.schedules || []; } }
   if (S.page === 'settings') { try { S.lastRestore = await inv('restore_status'); } catch { S.lastRestore = null; } }
@@ -273,6 +276,7 @@ function renderMain() {
     case 'memory': html = renderMemory(); break;
     case 'roles': html = renderRoles(); break;
     case 'activity': html = renderActivity(); break;
+    case 'perf': html = renderPerf(); break;
     case 'settings':
       if (!S.settingsDirty && document.getElementById('settingsRoot')) return;
       S.settingsDirty = false;
@@ -920,6 +924,45 @@ function renderRoles() {
 }
 
 // ---------- 活动 ----------
+
+function renderPerf() {
+  const p = S.perf || { empty: true };
+  const pct = (x) => (x == null ? '—' : `${x}%`);
+  const dur = (s) => (!s ? '—' : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`);
+  const tok = (n) => (!n ? '0' : n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+  const money = (v) => `$${(Number(v) || 0).toFixed(4)}`;
+  const head = `<div class="page-head"><div><h1 class="page-title">绩效<span class="grad">统计</span></h1><div class="page-sub">按角色、模型、项目统计通过率、tokens、成本与耗时${p.route_by_perf ? ' · 按绩效选模型：已开启' : ''}</div></div></div>`;
+  if (p.empty) {
+    return `<div class="page">${head}<div class="glass pf-card"><div class="empty">还没有运行记录。跑几个任务（或用 <code>flc-cli eval-run</code> 跑评测集）后这里会出现按模型/角色/项目的统计。</div></div></div>`;
+  }
+  const cards = [
+    ['运行次数', p.runs_total],
+    ['通过率', pct(p.pass_rate)],
+    ['平均耗时', dur(p.avg_duration_secs)],
+    ['总 tokens', tok((p.tokens && p.tokens.total) || 0)],
+    ['估算成本', money(p.cost_usd)],
+    ['自修轮次', p.self_fix || 0],
+  ].map(([k, v]) => `<div class="glass pf-kpi"><div class="k">${esc(k)}</div><div class="v">${esc(String(v))}</div></div>`).join('');
+  const tbl = (rows, cols) => !rows || !rows.length ? '<div class="empty">暂无数据</div>' :
+    `<table class="pf-tbl"><thead><tr>${cols.map((c) => `<th>${esc(c[0])}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td>${esc(String(c[1](r)))}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  const modelCols = [['模型', (r) => r.model], ['运行', (r) => r.runs], ['通过率', (r) => pct(r.pass_rate)], ['输入', (r) => tok(r.tokens && r.tokens.in)], ['输出', (r) => tok(r.tokens && r.tokens.out)], ['成本', (r) => money(r.cost_usd)], ['平均耗时', (r) => dur(r.avg_duration_secs)], ['自修', (r) => r.self_fix || 0]];
+  const roleCols = [['角色', (r) => r.name || r.role_id], ['运行', (r) => r.runs], ['通过率', (r) => pct(r.pass_rate)], ['自修', (r) => r.self_fix || 0], ['平均耗时', (r) => dur(r.avg_duration_secs)], ['tokens', (r) => tok(r.tokens && r.tokens.total)]];
+  const projCols = [['项目', (r) => r.name || r.project_id], ['运行', (r) => r.runs], ['通过率', (r) => pct(r.pass_rate)], ['成本', (r) => money(r.cost_usd)], ['平均耗时', (r) => dur(r.avg_duration_secs)]];
+  const abCols = [['模板', (r) => r.template_id], ['模型', (r) => r.model], ['运行', (r) => r.runs], ['通过率', (r) => pct(r.pass_rate)], ['平均耗时', (r) => dur(r.avg_duration_secs)], ['tokens', (r) => tok(r.tokens && r.tokens.total)]];
+  const ev = S.evalReport || { empty: true, items: [] };
+  const evs = ev.empty ? '<div class="empty">还没有评测任务。用 flc-cli eval-case-add 添加固定用例，再 eval-run --project <id> --model <模型>。</div>' :
+    `<table class="pf-tbl"><thead><tr><th>用例</th><th>模型</th><th>任务</th><th>结果</th></tr></thead><tbody>${ev.items.map((x) => `<tr><td>${esc(x.case)}</td><td>${esc(x.model)}</td><td><a class="pf-link" data-act="open-task" data-id="${esc(x.task_id)}">${esc(x.status)}</a></td><td>${esc(x.verdict)}</td></tr>`).join('')}</tbody></table>`;
+  return `<div class="page">${head}
+    <div class="pf-kpis">${cards}</div>
+    <div class="glass pf-card"><div class="card-head"><div class="card-title">按模型</div></div>${tbl(p.by_model || [], modelCols)}</div>
+    <div class="pf-two">
+      <div class="glass pf-card"><div class="card-head"><div class="card-title">按角色</div></div>${tbl(p.by_role || [], roleCols)}</div>
+      <div class="glass pf-card"><div class="card-head"><div class="card-title">按项目</div></div>${tbl(p.by_project || [], projCols)}</div>
+    </div>
+    <div class="glass pf-card"><div class="card-head"><div class="card-title">模板 × 模型 A/B 对比</div></div>${tbl(p.ab || [], abCols)}</div>
+    <div class="glass pf-card"><div class="card-head"><div class="card-title">评测集结果</div></div>${evs}</div>
+  </div>`;
+}
 
 function renderActivity() {
   const rows = (S.activity || []).map((a) => `<div class="act" ${a.task_id ? `data-act="open-task" data-id="${esc(a.task_id)}"` : ''}>

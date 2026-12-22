@@ -246,7 +246,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|e| format!("升级任务表失败: {e}"))?;
     }
     // 旧库升级：运行基线提交（用于 diff 审阅）、项目预算
-    let adds: [(&str, &str, &str); 10] = [
+    let adds: [(&str, &str, &str); 12] = [
         (
             "task_runs",
             "base_commit",
@@ -296,6 +296,16 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             "tasks",
             "pr_state",
             "ALTER TABLE tasks ADD COLUMN pr_state TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "tasks",
+            "template_id",
+            "ALTER TABLE tasks ADD COLUMN template_id TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "tasks",
+            "model_override",
+            "ALTER TABLE tasks ADD COLUMN model_override TEXT NOT NULL DEFAULT ''",
         ),
     ];
     for (tbl, col, ddl) in adds {
@@ -453,6 +463,11 @@ CREATE TABLE IF NOT EXISTS milestones (
 );
 CREATE INDEX IF NOT EXISTS idx_req_proj ON requirements(project_id);
 CREATE INDEX IF NOT EXISTS idx_ms_proj ON milestones(project_id);
+CREATE TABLE IF NOT EXISTS eval_cases (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL,
+  spec_md TEXT DEFAULT '', acceptance_json TEXT DEFAULT '[]', verify_cmd TEXT,
+  role_id TEXT DEFAULT 'role-dev', created_at INTEGER NOT NULL
+);
 "#;
 
 pub fn seed(conn: &Connection) -> Result<(), String> {

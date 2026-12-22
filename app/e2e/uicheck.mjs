@@ -352,11 +352,11 @@ try {
     out.pagination = nav ? nav.querySelectorAll('.nav-item').length : 0;
     return out;
   });
-  if (polish.navCut > 2 || polish.navVcut > 2 || polish.titleOverlap || !polish.shadow || polish.stats !== 5 || polish.wbars !== 7 || !polish.clock || !polish.themeBtn || polish.pagination !== 9) {
+  if (polish.navCut > 2 || polish.navVcut > 2 || polish.titleOverlap || !polish.shadow || polish.stats !== 5 || polish.wbars !== 7 || !polish.clock || !polish.themeBtn || polish.pagination !== 10) {
     failed = true;
     report.push('精修体检 × ' + JSON.stringify(polish));
   } else {
-    report.push(`精修体检 ✓（侧边栏 9 项不裁切/不重叠 · 浮雕生效 · 环形段 ${polish.dseg} · 柱 ${polish.wbars} · 时钟在走）`);
+    report.push(`精修体检 ✓（侧边栏 10 项不裁切/不重叠 · 浮雕生效 · 环形段 ${polish.dseg} · 柱 ${polish.wbars} · 时钟在走）`);
   }
 
   // 闪烁回归：静置 7 秒（≥3 个 2.2s 刷新周期），#main 不应被整块重建
@@ -683,6 +683,16 @@ try {
   await page.waitForTimeout(500);
   await shot('07-activity');
   report.push('活动审计 ✓');
+  // 7b) 绩效页（空态 + 有数据两种形态）
+  await gotoPage('perf');
+  await waitText('绩效');
+  const pfEmpty = await page.evaluate(() => ({
+    hasHead: !!document.querySelector('.page-title'),
+    text: (document.getElementById('main')?.innerText || '').includes('还没有运行记录') || !!document.querySelector('.pf-tbl'),
+  }));
+  if (!pfEmpty.hasHead || !pfEmpty.text) { failed = true; report.push('绩效页 × ' + JSON.stringify(pfEmpty)); }
+  else report.push('绩效页 ✓');
+  await shot('07b-perf');
 
   // 8) 需求对话（新对话 + 输入草稿）
   await gotoPage('chat');
