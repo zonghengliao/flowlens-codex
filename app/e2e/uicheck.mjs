@@ -868,23 +868,28 @@ try {
     const r = (q) => document.querySelector(q)?.getBoundingClientRect() || null;
     const stack = r('.ov-stack');
     const act = r('.ov-main .act-card');
-    const ms = r('.ov-main .ms-card');
+    const ms = r('.ms-card');
+    const hero = r('.ov-hero');
     const ins = r('.ov-main .insight-card');
     const fp = r('.ov-stack .fp-card');
-    if (!stack || !act || !ms || !ins) return { missing: true };
+    if (!stack || !act || !ms || !ins || !hero) return { missing: true };
     return {
+      msAboveHero: Math.round(hero.top - ms.bottom),
+      msBelowHead: Math.round(ms.top - (r('.page-head')?.bottom || 0)),
+      msFullWidth: Math.round(Math.abs(ms.width - hero.width)),
       stackVsAct: Math.round(Math.abs(stack.bottom - act.bottom)),
-      msVsInsTop: Math.round(Math.abs(ms.top - ins.top)),
-      msVsInsBottom: Math.round(Math.abs(ms.bottom - ins.bottom)),
-      gap1: Math.round(ms.top - stack.bottom),
+      insGap: Math.round(ins.top - Math.max(stack.bottom, act.bottom)),
+      insSpan: Math.round(Math.abs(ins.left - stack.left) + Math.abs(ins.right - (r('.ov-slot')?.right || 0))),
       gap2: Math.round(act.bottom - (fp ? fp.bottom + 16 : stack.bottom)),
     };
   });
-  if (gapInfo.missing) throw new Error('指挥中心四宫格元素缺失');
-  for (const k of ['stackVsAct', 'msVsInsTop', 'msVsInsBottom']) {
-    if (gapInfo[k] > 2) throw new Error(`指挥中心对齐偏差 ${k}=${gapInfo[k]}px`);
-  }
-  if (gapInfo.gap1 < 12) throw new Error('指挥中心上下块间距过小：' + gapInfo.gap1 + 'px');
+  if (gapInfo.missing) throw new Error('指挥中心元素缺失');
+  if (gapInfo.msBelowHead < 4) throw new Error('里程碑卡未位于页面顶部：' + gapInfo.msBelowHead + 'px');
+  if (gapInfo.msAboveHero < 8) throw new Error('里程碑卡与下方区块间距过小：' + gapInfo.msAboveHero + 'px');
+  if (gapInfo.msFullWidth > 2) throw new Error(`里程碑卡未通栏：差 ${gapInfo.msFullWidth}px`);
+  if (gapInfo.stackVsAct > 2) throw new Error(`指挥中心对齐偏差 stackVsAct=${gapInfo.stackVsAct}px`);
+  if (gapInfo.insSpan > 2) throw new Error(`执行洞察未通栏：差 ${gapInfo.insSpan}px`);
+  if (gapInfo.insGap < 12) throw new Error('执行洞察与上方块间距过小：' + gapInfo.insGap + 'px ' + JSON.stringify(gapInfo));
   await shot('12-overview-insights');
   report.push('执行洞察卡 ✓');
 

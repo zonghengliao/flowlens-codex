@@ -770,8 +770,7 @@ details .prose { margin-top: 8px; background: var(--well); border-radius: 14px; 
 .ov-slot > .glass { position: absolute; inset: 0; margin: 0; }
 .ov-main .act-card { display: flex; flex-direction: column; }
 .ov-main .act-list { max-height: none; flex: 1; min-height: 0; overflow-y: auto; }
-.ov-main .ms-card { display: flex; flex-direction: column; justify-content: center; }
-.ov-main .insight-card { display: flex; flex-direction: column; }
+.ov-main .insight-card { display: flex; flex-direction: column; grid-column: 1 / -1; }
 .ov-main .ins-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); flex: 1; align-content: center; }
 .ms-empty { padding: 13px 18px; }
 .ms-empty .ms-top b { flex: none; }
