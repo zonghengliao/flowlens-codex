@@ -81,3 +81,58 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --manifest-path app/src-tauri/Cargo.toml --all -- --check
+
+  uicheck:
+    name: UI check (uicheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux webkit dependencies
+        run: |
+          SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" apt-get update
+          SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev librsvg2-dev patchelf \
+            libayatana-appindicator3-dev build-essential curl wget file
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile && pnpm build
+        working-directory: app
+      - name: Build flc-cli
+        working-directory: app/src-tauri
+        run: cargo build --bin flc-cli
+      - name: Install playwright
+        run: npm install -g playwright@1.65.0
+      - name: Run uicheck
+        working-directory: app
+        env:
+          FLC_CLI: ${{ github.workspace }}/app/src-tauri/target/debug/flc-cli
+          FLC_PW: ${{ env.RUNNER_TEMP }}/../.npm-global/lib/node_modules/playwright
+        run: |
+          export FLC_PW="$(npm root -g)/playwright"
+          ok=0
+          for i in 1 2 3; do
+            echo "=== attempt $i ==="
+            if node e2e/uicheck.mjs --out "$RUNNER_TEMP/uicheck-shots" 2>&1 | tee "$RUNNER_TEMP/uicheck.log"; then
+              if grep -q "RESULT=PASS" "$RUNNER_TEMP/uicheck.log"; then ok=1; break; fi
+            fi
+          done
+          if [ "$ok" != 1 ]; then
+            echo "--- uicheck failed, last log tail ---"
+            tail -40 "$RUNNER_TEMP/uicheck.log"
+            exit 1
+          fi
