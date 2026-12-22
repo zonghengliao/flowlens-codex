@@ -6427,14 +6427,26 @@ impl Engine {
                     .unwrap_or_else(|| "qwen3-embedding:0.6b-4k".to_string()),
             )
         };
+        let (a2a_enabled, a2a_port, a2a_token_set) = {
+            let c = self.db.lock().unwrap();
+            (
+                get_setting_raw(&c, "a2a_enabled").as_deref() == Some("1"),
+                get_setting_raw(&c, "a2a_port")
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                    .unwrap_or(8791),
+                get_setting_raw(&c, "a2a_token")
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false),
+            )
+        };
         json!({
             "embedding_enabled": emb_enabled,
             "embedding_url": emb_url,
             "embedding_model": emb_model,
-            "a2a_enabled": get_setting_raw(&self.db.lock().unwrap(), "a2a_enabled").as_deref() == Some("1"),
-            "a2a_port": get_setting_raw(&self.db.lock().unwrap(), "a2a_port").and_then(|v| v.trim().parse::<u16>().ok()).unwrap_or(8791),
+            "a2a_enabled": a2a_enabled,
+            "a2a_port": a2a_port,
             "a2a_port_listening": crate::a2a::listening_port(),
-            "a2a_token_set": get_setting_raw(&self.db.lock().unwrap(), "a2a_token").map(|v| !v.trim().is_empty()).unwrap_or(false),
+            "a2a_token_set": a2a_token_set,
             "data_dir": data_dir.to_string_lossy(),
             "data_dir_source": db::data_dir_source(),
             "data_dir_setting": data_dir_setting,
