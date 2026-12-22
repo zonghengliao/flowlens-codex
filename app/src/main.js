@@ -451,8 +451,8 @@ function overviewAlerts() {
 function fingerprintCard() {
   const cs = (S.fingerprints && S.fingerprints.clusters) || [];
   if (!cs.length) return '';
-  return `<div class="glass" style="margin-top:16px"><div class="card-head"><div class="card-title"><span class="dot"></span>失败指纹</div><span class="grow"></span><button class="btn ghost sm" data-act="gen-report" data-days="1">日报</button><button class="btn ghost sm" data-act="gen-report" data-days="7">周报</button><button class="btn ghost sm" data-act="project-health">项目体检</button><span class="chip">${cs.length} 类</span></div>
-    ${cs.slice(0, 6).map((c) => `<div style="padding:6px 0;border-top:1px dashed var(--border);font-size:12px"><b>×${c.count}</b> ${esc(c.reason)}<div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap">${(c.tasks || []).map((t) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(t.id)}">${esc(t.title)}</button>`).join('')}</div></div>`).join('')}</div>`;
+  return `<div class="glass fp-card"><div class="card-head"><div class="card-title"><span class="dot"></span>失败指纹</div><div class="card-tools"><button class="btn ghost sm" data-act="gen-report" data-days="1">日报</button><button class="btn ghost sm" data-act="gen-report" data-days="7">周报</button><button class="btn ghost sm" data-act="project-health">项目体检</button><span class="chip">${cs.length} 类</span></div></div>
+    ${cs.slice(0, 6).map((c) => `<div class="fp-row"><div class="fp-reason"><b class="fp-n">×${c.count}</b><span>${esc(c.reason)}</span></div><div class="fp-tasks">${(c.tasks || []).map((t) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(t.id)}">${esc(t.title)}</button>`).join('')}</div></div>`).join('')}</div>`;
 }
 
 function renderOverview() {
