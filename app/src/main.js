@@ -1314,7 +1314,16 @@ async function act(name, el, ev) {
       break;
     }
     case 'accept': {
-      try { await inv('review_task', { task_id: id, pass: true, note: '' }); toast('已验收通过', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      try { await inv('review_task', { task_id: id, pass: true, note: '' }); toast('已验收通过', 'ok'); await tick(); }
+      catch (e) {
+        const msg = String(e);
+        if (msg.includes('自动合并') || msg.includes('冲突')) {
+          const ok = await askConfirm(msg + '\n\n要强制验收通过吗？任务分支会保留、不合入默认分支，稍后可手动合并。', { title: '分支合并冲突', okLabel: '强制通过（不合入分支）', danger: false });
+          if (ok) {
+            try { await inv('review_task', { task_id: id, pass: true, note: '', force: true }); toast('已强制验收通过（分支已保留）', 'ok'); await tick(); } catch (e2) { toast(String(e2), 'err'); }
+          }
+        } else { toast(msg, 'err'); }
+      }
       break;
     }
     case 'reject': openRejectModal(id); break;

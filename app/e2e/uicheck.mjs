@@ -81,7 +81,7 @@ function invokeMap(cmd, p = {}) {
     case 'task_detail': return cli(['task', '--id', s(p.task_id)]);
     case 'dispatch_task': return cli(['dispatch', '--id', s(p.task_id)]);
     case 'interrupt_run': return cli(['interrupt', '--run', s(p.run_id)]);
-    case 'review_task': return cli(['review', '--id', s(p.task_id), ...(p.pass ? ['--pass'] : []), ...opt('--note', p.note)]);
+    case 'review_task': return cli(['review', '--id', s(p.task_id), ...(p.pass ? ['--pass'] : []), ...opt('--note', p.note), ...(p.force ? ['--force'] : [])]);
     case 'cancel_task': return cli(['cancel', '--id', s(p.task_id)]);
     case 'reopen_task': return cli(['reopen', '--id', s(p.task_id)]);
     case 'update_task': return cli(['task-update', '--id', s(p.id), ...opt('--title', p.title), ...opt('--spec', p.spec_md), ...opt('--verify', p.verify_cmd), ...opt('--acceptance', (p.acceptance || []).join('|')), ...opt('--role', p.role_id)]);
@@ -732,6 +732,25 @@ try {
   if (gapInfo.gap < 12) throw new Error('执行洞察卡与下方卡片间距过小：' + gapInfo.gap + 'px');
   await shot('12-overview-insights');
   report.push('执行洞察卡 ✓');
+
+  // 9d) 待验收任务点「验收通过」应能真正通过
+  const pr0 = cli(['project-list'])[0];
+  const rv = cli(['task-add', '--project', pr0.id, '--title', '验收按钮回归探针', '--spec', '点验收通过应进入已完成', '--acceptance', '进入已完成', '--role', 'role-dev', '--status', 'ready']);
+  execFileSync('sqlite3', [path.join(DATA, 'flowlens-codex.db'), `update tasks set status='review' where id='${rv.id}';`]);
+  await gotoPage('board');
+  await page.waitForTimeout(600);
+  await page.locator('.tcard').filter({ hasText: '验收按钮回归探针' }).first().click();
+  await page.waitForTimeout(700);
+  const accBtn = page.locator('.drawer [data-act="accept"]');
+  if (!(await accBtn.count())) throw new Error('待验收任务抽屉里没有验收通过按钮');
+  await accBtn.first().click();
+  await page.waitForTimeout(1200);
+  const rvAfter = cli(['task', '--id', rv.id]);
+  const rvStatus = (rvAfter.task || rvAfter).status;
+  if (rvStatus !== 'done') throw new Error('点验收通过没生效，状态仍是: ' + rvStatus);
+  report.push('待验收→验收通过 ✓');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
 
   // 10) 新建任务弹窗（打开看结构）
   await gotoPage('board');

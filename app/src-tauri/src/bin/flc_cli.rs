@@ -276,10 +276,11 @@ fn main() {
         "approvals" => Ok(eng.approvals(args.iter().any(|a| a == "--pending"))),
         "review" => {
             let pass = args.iter().any(|a| a == "--pass");
-            eng.review_task(
+            eng.review_task_force(
                 &arg(&args, "--id").unwrap_or_default(),
                 pass,
                 &arg(&args, "--note").unwrap_or_default(),
+                args.iter().any(|a| a == "--force"),
             )
             .map(|_| json!({"ok": true}))
         }

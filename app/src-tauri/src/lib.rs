@@ -86,13 +86,17 @@ fn approve_approval(state: State<Engine>, payload: Value) -> Result<Value, Strin
 
 #[tauri::command]
 fn review_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
-    state.review_task(
+    state.review_task_force(
         &s(&payload, "task_id"),
         payload
             .get("pass")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         &s(&payload, "note"),
+        payload
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     )?;
     Ok(json!({"ok": true}))
 }

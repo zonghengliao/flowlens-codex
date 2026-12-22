@@ -2519,6 +2519,17 @@ impl Engine {
     }
 
     pub fn review_task(&self, task_id: &str, pass: bool, note: &str) -> Result<(), String> {
+        self.review_task_force(task_id, pass, note, false)
+    }
+
+    /// 验收。force=true 时若任务分支与默认分支合并冲突，跳过合并直接通过（分支保留，可稍后手动合并）。
+    pub fn review_task_force(
+        &self,
+        task_id: &str,
+        pass: bool,
+        note: &str,
+        force: bool,
+    ) -> Result<(), String> {
         let c = self.db.lock().unwrap();
         let status: String = c
             .query_row(
@@ -2533,6 +2544,7 @@ impl Engine {
         if pass {
             // 验收通过时把任务分支合回项目默认分支：否则成果只留在 codex/xxx 分支上，
             // 用户以为做完了、主仓库里却什么都没变。
+            let mut kept_branch: Option<String> = None;
             if let Some((repo, cur_branch, wt, branch)) = self.run_branch_for_merge(&c, task_id) {
                 let cur = git_out(
                     std::path::Path::new(&repo),
@@ -2564,48 +2576,95 @@ impl Engine {
                     let _ = std::process::Command::new("git")
                         .args(["-C", &repo, "merge", "--abort"])
                         .output();
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    return Err(format!(
-                        "自动合并分支 {branch} 失败（可能冲突），已回滚合并，任务保持 review：{}",
-                        err.lines().next().unwrap_or("未知错误")
-                    ));
-                }
-                // 合并成功后清理 worktree 和已合并的分支，不留残留；
-                // 同任务历史尝试留下的分支也一起删（它们已随合并进入默认分支）
-                if !wt.is_empty() {
-                    let _ = std::process::Command::new("git")
-                        .args(["-C", &repo, "worktree", "remove", "--force", &wt])
-                        .output();
-                }
-                let mut brs: Vec<String> = Vec::new();
-                if let Ok(mut st) = c.prepare(
-                    "SELECT DISTINCT branch FROM task_runs WHERE task_id=? AND branch IS NOT NULL AND branch != ''",
-                ) {
-                    if let Ok(it) = st.query_map(params![task_id], |r| r.get::<_, String>(0)) {
-                        for b in it.flatten() {
-                            brs.push(b);
+                    let raw = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let mut files: Vec<String> = Vec::new();
+                    for line in raw.lines() {
+                        let line = line.trim();
+                        if let Some(f) = line.strip_prefix("CONFLICT (content): Merge conflict in")
+                        {
+                            files.push(f.trim().to_string());
+                        } else if let Some(f) = line.strip_prefix("CONFLICT (modify/delete):") {
+                            files.push(
+                                f.split(" deleted in")
+                                    .next()
+                                    .unwrap_or(f)
+                                    .trim()
+                                    .to_string(),
+                            );
                         }
                     }
+                    let head: String = raw
+                        .lines()
+                        .find(|l| l.trim_start().starts_with("CONFLICT"))
+                        .or_else(|| raw.lines().find(|l| !l.trim().is_empty()))
+                        .unwrap_or("未知错误")
+                        .trim()
+                        .to_string();
+                    if force {
+                        // 强制通过：不合入默认分支，分支保留供人工处理
+                        kept_branch = Some(branch.clone());
+                    } else {
+                        let files_txt = if files.is_empty() {
+                            String::new()
+                        } else {
+                            format!("，冲突文件：{}", files.join("、"))
+                        };
+                        return Err(format!(
+                            "自动合并分支 {branch} 失败：{}（与默认分支 {cur_branch} 冲突{files_txt}）。已回滚合并，任务保持待验收——可点「强制通过（不合入分支）」保留分支稍后手动合并，或在仓库里解决冲突后重试。",
+                            head
+                        ));
+                    }
                 }
-                if !brs.iter().any(|b| b == &branch) {
-                    brs.push(branch.clone());
-                }
-                for b in brs {
-                    let _ = std::process::Command::new("git")
-                        .args(["-C", &repo, "branch", "-d", &b])
-                        .output();
+                if kept_branch.is_none() {
+                    // 合并成功后清理 worktree 和已合并的分支，不留残留；
+                    // 同任务历史尝试留下的分支也一起删（它们已随合并进入默认分支）
+                    if !wt.is_empty() {
+                        let _ = std::process::Command::new("git")
+                            .args(["-C", &repo, "worktree", "remove", "--force", &wt])
+                            .output();
+                    }
+                    let mut brs: Vec<String> = Vec::new();
+                    if let Ok(mut st) = c.prepare(
+                        "SELECT DISTINCT branch FROM task_runs WHERE task_id=? AND branch IS NOT NULL AND branch != ''",
+                    ) {
+                        if let Ok(it) = st.query_map(params![task_id], |r| r.get::<_, String>(0)) {
+                            for b in it.flatten() {
+                                brs.push(b);
+                            }
+                        }
+                    }
+                    if !brs.iter().any(|b| b == &branch) {
+                        brs.push(branch.clone());
+                    }
+                    for b in brs {
+                        let _ = std::process::Command::new("git")
+                            .args(["-C", &repo, "branch", "-d", &b])
+                            .output();
+                    }
                 }
             }
             c.execute("UPDATE tasks SET status='done', done_at=?, updated_at=?, blocker_reason=NULL WHERE id=?", params![now(), now(), task_id]).map_err(|e| e.to_string())?;
-            db::event(
+            let mut ev = json!({"note": note});
+            if let Some(b) = &kept_branch {
+                ev["force"] = json!(true);
+                ev["branch_kept"] = json!(b);
+            }
+            db::event(&c, Some(task_id), None, "accepted", "human", ev.clone());
+            db::audit(
                 &c,
-                Some(task_id),
-                None,
-                "accepted",
                 "human",
-                json!({"note": note}),
+                if kept_branch.is_some() {
+                    "task_accept_force"
+                } else {
+                    "task_accept"
+                },
+                task_id,
+                ev,
             );
-            db::audit(&c, "human", "task_accept", task_id, json!({"note": note}));
         } else if note.trim().is_empty() {
             return Err("打回必须写原因".into());
         } else {
