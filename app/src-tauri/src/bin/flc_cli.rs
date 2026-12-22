@@ -299,6 +299,14 @@ fn main() {
             let deps: Vec<String> = args.windows(2).filter(|w| w[0] == "--dep").map(|w| w[1].clone()).collect();
             eng.update_task(&json!({"id": tid, "depends_on": deps}))
         }
+        "fingerprints" => Ok(eng.failure_fingerprints(&arg(&args, "--project").unwrap_or_default())),
+        "alerts" => Ok(eng.alerts(&arg(&args, "--project").unwrap_or_default())),
+        "diagnose" => eng.diagnose_task(&arg(&args, "--id").unwrap_or_default()),
+        "decompose" => eng.decompose_task(&arg(&args, "--id").unwrap_or_default()),
+        "run-schedules" => eng.run_due_schedules(),
+        "report" => eng.report(&arg(&args, "--project").unwrap_or_default(), arg(&args, "--days").and_then(|x| x.parse().ok()).unwrap_or(1)),
+        "health" => eng.project_health(&arg(&args, "--project").unwrap_or_default()),
+        "verify-backup" => eng.verify_backup(),
         "task-diff" => Ok(eng.task_diff(&arg(&args, "--id").unwrap_or_default())),
         "pre-review" => eng.pre_review(&arg(&args, "--id").unwrap_or_default()),
         "merge-memories" => Ok(eng.merge_similar_candidates(&arg(&args, "--project").unwrap_or_default())),

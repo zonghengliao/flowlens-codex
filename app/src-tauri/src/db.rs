@@ -247,8 +247,16 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     }
     // 旧库升级：运行基线提交（用于 diff 审阅）、项目预算
     let adds: [(&str, &str, &str); 2] = [
-        ("task_runs", "base_commit", "ALTER TABLE task_runs ADD COLUMN base_commit TEXT"),
-        ("projects", "budget_tokens", "ALTER TABLE projects ADD COLUMN budget_tokens INTEGER"),
+        (
+            "task_runs",
+            "base_commit",
+            "ALTER TABLE task_runs ADD COLUMN base_commit TEXT",
+        ),
+        (
+            "projects",
+            "budget_tokens",
+            "ALTER TABLE projects ADD COLUMN budget_tokens INTEGER",
+        ),
     ];
     for (tbl, col, ddl) in adds {
         let has = conn
@@ -267,7 +275,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
                 .map_err(|e| format!("升级 {tbl} 失败: {e}"))?;
         }
     }
-        // B1：FTS5 全文索引（外部内容表 + 触发器保持同步；启动时重建一次保证一致）
+    // B1：FTS5 全文索引（外部内容表 + 触发器保持同步；启动时重建一次保证一致）
     let fts = "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, content, key, content='memories', content_rowid='rowid');
 CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid,title,content,key) VALUES(new.rowid,new.title,new.content,new.key); END;
 CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,title,content,key) VALUES('delete',old.rowid,old.title,old.content,old.key); END;
@@ -277,7 +285,10 @@ CREATE TRIGGER IF NOT EXISTS tasks_fts_ai AFTER INSERT ON tasks BEGIN INSERT INT
 CREATE TRIGGER IF NOT EXISTS tasks_fts_ad AFTER DELETE ON tasks BEGIN INSERT INTO tasks_fts(tasks_fts,rowid,title,spec_md) VALUES('delete',old.rowid,old.title,old.spec_md); END;
 CREATE TRIGGER IF NOT EXISTS tasks_fts_au AFTER UPDATE ON tasks BEGIN INSERT INTO tasks_fts(tasks_fts,rowid,title,spec_md) VALUES('delete',old.rowid,old.title,old.spec_md); INSERT INTO tasks_fts(rowid,title,spec_md) VALUES(new.rowid,new.title,new.spec_md); END;";
     let _ = conn.execute_batch(fts);
-    let _ = conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')", []);
+    let _ = conn.execute(
+        "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+        [],
+    );
     let _ = conn.execute("INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild')", []);
     Ok(())
 }
@@ -330,6 +341,12 @@ CREATE TABLE IF NOT EXISTS task_events (
   actor TEXT DEFAULT 'system', payload_json TEXT DEFAULT '{}', at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, id);
+CREATE TABLE IF NOT EXISTS schedules (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'daily_plan', time_of_day TEXT DEFAULT '09:00',
+  goal TEXT DEFAULT '', enabled INTEGER DEFAULT 1, last_run_at INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY, task_id TEXT, run_id TEXT, rpc_id INTEGER, kind TEXT DEFAULT '',
   request_json TEXT DEFAULT '{}', risk TEXT DEFAULT 'mid',

@@ -427,16 +427,36 @@ fn read_loop(inner: Arc<SessionInner>, stdout: std::process::ChildStdout) {
                             .unwrap_or(0);
                         let (hit, warn) = check_budgets(&c, &inner.task_id, run_total);
                         if warn && !inner.budget_warned.swap(true, Ordering::SeqCst) {
-                            db::event(&c, Some(&inner.task_id), Some(&inner.run_id), "budget_warning", "system", json!({"tokens": run_total}));
-                            emit(&inner.app, json!({"type":"budget_warning","run_id":inner.run_id,"task_id":inner.task_id,"tokens":run_total}));
+                            db::event(
+                                &c,
+                                Some(&inner.task_id),
+                                Some(&inner.run_id),
+                                "budget_warning",
+                                "system",
+                                json!({"tokens": run_total}),
+                            );
+                            emit(
+                                &inner.app,
+                                json!({"type":"budget_warning","run_id":inner.run_id,"task_id":inner.task_id,"tokens":run_total}),
+                            );
                         }
                         if let Some(reason) = hit {
                             let mut g = inner.budget_reason.lock().unwrap();
                             if g.is_none() {
                                 *g = Some(reason.clone());
                                 drop(g);
-                                db::event(&c, Some(&inner.task_id), Some(&inner.run_id), "budget_exceeded", "system", json!({"reason": reason, "tokens": run_total}));
-                                emit(&inner.app, json!({"type":"budget_exceeded","run_id":inner.run_id,"task_id":inner.task_id,"reason":reason}));
+                                db::event(
+                                    &c,
+                                    Some(&inner.task_id),
+                                    Some(&inner.run_id),
+                                    "budget_exceeded",
+                                    "system",
+                                    json!({"reason": reason, "tokens": run_total}),
+                                );
+                                emit(
+                                    &inner.app,
+                                    json!({"type":"budget_exceeded","run_id":inner.run_id,"task_id":inner.task_id,"reason":reason}),
+                                );
                                 // 直接终止 app-server；读线程 EOF 后把预算原因作为失败原因回传
                                 if let Ok(mut ch) = inner.child.lock() {
                                     if let Some(mut p) = ch.take() {
@@ -820,15 +840,23 @@ impl CodexSession {
     }
 }
 
-
 /// 三级预算检查：返回 (超限原因, 是否达到 80% 预警线)
 fn check_budgets(c: &Connection, task_id: &str, run_total: i64) -> (Option<String>, bool) {
     let task_budget: i64 = c
-        .query_row("SELECT COALESCE(budget_tokens,0) FROM tasks WHERE id=?", params![task_id], |r| r.get(0))
+        .query_row(
+            "SELECT COALESCE(budget_tokens,0) FROM tasks WHERE id=?",
+            params![task_id],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     if task_budget > 0 {
         if run_total >= task_budget {
-            return (Some(format!("任务超预算：本次运行已用 {run_total} tokens，超过任务预算 {task_budget}")), true);
+            return (
+                Some(format!(
+                    "任务超预算：本次运行已用 {run_total} tokens，超过任务预算 {task_budget}"
+                )),
+                true,
+            );
         }
         if run_total * 100 >= task_budget * 80 && run_total * 100 < task_budget * 100 {
             let warn = true;
@@ -853,7 +881,12 @@ fn project_and_daily(c: &Connection, task_id: &str) -> (Option<String>, bool) {
             .query_row("SELECT COALESCE(SUM(r.tokens_in+r.tokens_out),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=(SELECT project_id FROM tasks WHERE id=?)", params![task_id], |r| r.get(0))
             .unwrap_or(0);
         if used >= project_budget {
-            return (Some(format!("项目超预算：项目累计已用 {used} tokens，超过项目预算 {project_budget}")), true);
+            return (
+                Some(format!(
+                    "项目超预算：项目累计已用 {used} tokens，超过项目预算 {project_budget}"
+                )),
+                true,
+            );
         }
         if used * 100 >= project_budget * 80 {
             return (None, true);

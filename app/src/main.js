@@ -120,6 +120,11 @@ async function refreshPageData() {
   if (S.page === 'roles') S.roles = await inv('list_roles');
   if (S.page === 'activity') S.activity = await inv('recent_activity', { limit: 100 });
   if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 100 });
+  if (S.page === 'settings' && S.projectId) { try { S.schedules = await inv('list_schedules', { project_id: S.projectId }); } catch { S.schedules = S.schedules || []; } }
+  if (S.projectId) {
+    try { S.alertsData = await inv('alerts', { project_id: S.projectId }); } catch { S.alertsData = S.alertsData || { alerts: [] }; }
+    if (S.page === 'overview') { try { S.fingerprints = await inv('failure_fingerprints', { project_id: S.projectId }); } catch { S.fingerprints = S.fingerprints || { clusters: [] }; } }
+  }
   if (S.page === 'board') {
     // 看板只依赖 tasks
   }
@@ -155,6 +160,8 @@ async function tick(force = false) {
     await refreshBoot();
     await refreshPageData();
     syncApprovalAlerts();
+    syncNewAlerts();
+    await maybeRunSchedules();
     renderChrome();
     renderMain();
     if (S.page === 'overview') updateElapsed();
@@ -402,6 +409,51 @@ function updateClock() {
   if (dt) dt.textContent = `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日 · 星期${'日一二三四五六'[d.getDay()]}`;
 }
 
+async function maybeRunSchedules() {
+  const now = Date.now();
+  if (S.lastSchCheck && now - S.lastSchCheck < 60000) return;
+  S.lastSchCheck = now;
+  try {
+    const r = await inv('run_due_schedules');
+    const ran = (r && r.ran) || [];
+    if (ran.length) {
+      toast(`定时计划已执行 ${ran.length} 项`, 'ok');
+      S.settings = await inv('settings_info');
+      if (S.page === 'settings' && S.projectId) S.schedules = await inv('list_schedules', { project_id: S.projectId });
+      S.boot = await inv('bootstrap');
+      if (S.projectId) S.tasks = await inv('list_tasks', { project_id: S.projectId });
+    }
+  } catch (e) { console.error(e); }
+}
+
+function syncNewAlerts() {
+  const list = (S.alertsData && S.alertsData.alerts) || [];
+  S.seenAlerts = S.seenAlerts || new Set();
+  for (const a of list) {
+    const key = `${a.type}:${a.id}:${a.run_id || ''}`;
+    if (S.seenAlerts.has(key)) continue;
+    S.seenAlerts.add(key);
+    if (a.type === 'stuck') toast(`疑似卡死：${a.title} 已静默 ${a.minutes} 分钟`, 'err');
+    else if (a.type === 'blocked_timeout') toast(`阻塞超时：${a.title} 已阻塞 ${a.minutes} 分钟`, 'err');
+    else if (a.type === 'approval_timeout') toast(`审批超时：${a.title || a.task_id} 已等待 ${a.minutes} 分钟`, 'err');
+  }
+}
+
+function overviewAlerts() {
+  const list = (S.alertsData && S.alertsData.alerts) || [];
+  if (!list.length) return '';
+  const label = { stuck: '疑似卡死', blocked_timeout: '阻塞超时', approval_timeout: '审批超时' };
+  return `<div class="glass" style="margin-bottom:16px;border-color:rgba(224,106,106,.45)"><div class="card-head"><div class="card-title"><span class="dot" style="background:#e06a6a"></span>需要处理 <span class="chip red">${list.length}</span></div></div>
+    ${list.map((a) => `<div class="alert red" style="margin-bottom:6px;display:flex;align-items:center;gap:8px"><span>${label[a.type] || a.type}：${esc(a.title || a.task_id)}（${a.minutes} 分钟）</span><span class="grow"></span><button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">查看</button></div>`).join('')}</div>`;
+}
+
+function fingerprintCard() {
+  const cs = (S.fingerprints && S.fingerprints.clusters) || [];
+  if (!cs.length) return '';
+  return `<div class="glass" style="margin-top:16px"><div class="card-head"><div class="card-title"><span class="dot"></span>失败指纹</div><span class="grow"></span><button class="btn ghost sm" data-act="gen-report" data-days="1">日报</button><button class="btn ghost sm" data-act="gen-report" data-days="7">周报</button><button class="btn ghost sm" data-act="project-health">项目体检</button><span class="chip">${cs.length} 类</span></div>
+    ${cs.slice(0, 6).map((c) => `<div style="padding:6px 0;border-top:1px dashed var(--border);font-size:12px"><b>×${c.count}</b> ${esc(c.reason)}<div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap">${(c.tasks || []).map((t) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(t.id)}">${esc(t.title)}</button>`).join('')}</div></div>`).join('')}</div>`;
+}
+
 function renderOverview() {
   if (!S.projects.length) return renderOnboard();
   const b = S.boot;
@@ -413,6 +465,7 @@ function renderOverview() {
   const groups = donutGroups(S.tasks);
   const donutTotal = groups.reduce((a, g) => a + g.n, 0);
 
+  const fpCard = fingerprintCard();
   const statsHtml = `
   <div class="stats">
     <div class="glass stat c1"><div class="v">${counts.running || 0}<small>/ ${b.wip_limit ?? 1} WIP</small></div><div class="k">${IC.pulse} 运行中</div></div>
@@ -530,6 +583,8 @@ function renderOverview() {
     </div>
     <div class="ov-hero">${heroCard}${donutCard}${weekBarsHtml(S.activity)}</div>
     ${statsHtml}
+    ${overviewAlerts()}
+  ${fpCard}
     ${insightCard}
     <div class="ov-grid">${runCard}${actCard}</div>
   </div>`;
@@ -907,6 +962,8 @@ function renderDrawer() {
     acts += `<button class="btn primary sm" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button><button class="btn ghost sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
   }
   if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
+  if (st === 'blocked' || st === 'todo' || st === 'ready' || st === 'review') acts += `<button class="btn ghost sm" data-act="ai-diagnose" data-id="${esc(t.id)}">AI 诊断</button>`;
+  if (st === 'todo' || st === 'ready') acts += `<button class="btn ghost sm" data-act="decompose-task" data-id="${esc(t.id)}">一键拆卡</button>`;
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button><button class="btn ghost sm" data-act="ai-review" data-id="${esc(t.id)}">AI 预审</button>`;
   acts += `<button class="btn ghost sm" data-act="copy-summary" data-id="${esc(t.id)}">复制摘要</button>`;
   acts += `<button class="btn ghost sm" data-act="export-task" data-id="${esc(t.id)}">${IC.file || IC.download || ''} 导出 .md</button>`;
@@ -937,6 +994,7 @@ function drawerOverview(d) {
     </div>
     <div class="sect"><h4>验证命令</h4><div class="box prose mono">${esc(t.verify_cmd || '（未指定，派发时回落到项目 test_cmd）')}</div></div>
     <div class="sect"><h4>上下文包</h4>${d.context_packs.length ? `<div class="box" style="font-size:12.5px;color:var(--fg-2)">第 ${d.context_packs[0].version} 版 · 约 ${fmtNum(d.context_packs[0].token_est)} tokens · 注入记忆 ${(d.context_packs[0].memory_ids || []).length} 条<br/><span style="font-family:var(--mono);font-size:11px;color:var(--muted)">${esc(JSON.stringify(d.context_packs[0].sections))}</span></div>` : '<div class="page-sub">每次派发时为该次尝试生成一个上下文包，记录注入了哪些记忆。</div>'}</div>
+    ${(d.artifacts || []).filter((a) => a.kind === 'ai_diag').slice(0, 1).map((a) => { const g = a.meta || {}; return `<div class="sect"><h4>AI 诊断</h4><div class="box"><div class="prose">${esc(g.summary || '')}</div>${(g.causes || []).length ? `<ul class="diag-list">${g.causes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}${(g.next_steps || []).length ? `<div class="page-sub" style="margin-top:4px">下一步</div><ul class="diag-list">${g.next_steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}${g.fix_task && g.fix_task.title ? `<div style="margin-top:8px"><button class="btn sm" data-act="diag-to-task" data-id="${esc(d.task.id)}">转修复子任务：${esc(g.fix_task.title)}</button></div>` : ''}</div></div>`; }).join('')}
     ${latest ? `<div class="sect"><h4>最近交接包</h4><div class="box"><div class="prose">${esc(latest.summary_md || '（无摘要）')}</div></div></div>` : ''}`;
 }
 
@@ -1068,8 +1126,8 @@ function openProjectModal(p = null) {
 }
 
 function openTaskModal(parentId = '', opts = {}) {
-  const deps0 = opts.depends_on || [];
   const edit = opts.edit || null;
+  const deps0 = opts.depends_on || ((edit && S.detail && S.detail.task && S.detail.task.id === edit.id) ? (S.detail.dependencies || []).map((x) => x.id) : []);
   const src = edit || opts.prefill || {};
   const selRole = src.role_id || 'role-dev';
   const roleOpts = (S.roles || []).map((r) => `<option value="${esc(r.id)}" ${r.id === selRole ? 'selected' : ''}>${ROLE_ICON[r.id] || '🤖'} ${esc(r.name)}</option>`).join('');
@@ -1394,6 +1452,67 @@ async function act(name, el, ev) {
       } catch (e) { toast(String(e), 'err'); }
       break;
     }
+    case 'add-schedule': {
+      try {
+        const kind = (document.getElementById('schKind') || {}).value || 'daily_plan';
+        const time_of_day = ((document.getElementById('schTime') || {}).value || '09:00').trim();
+        const name = ((document.getElementById('schName') || {}).value || '').trim();
+        const goal = ((document.getElementById('schGoal') || {}).value || '').trim();
+        if (!S.projectId) { toast('请先选择项目', 'err'); break; }
+        await inv('upsert_schedule', { project_id: S.projectId, kind, time_of_day, name, goal, enabled: true });
+        S.schedules = await inv('list_schedules', { project_id: S.projectId });
+        renderMain(); toast('已添加定时项', 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'del-schedule': {
+      try {
+        await inv('delete_schedule', { id: id });
+        S.schedules = await inv('list_schedules', { project_id: S.projectId });
+        renderMain(); toast('已删除', 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'run-schedules': {
+      try {
+        const r = await inv('run_due_schedules');
+        const n = ((r && r.ran) || []).length;
+        toast(n ? `已执行 ${n} 项到点计划` : '没有到点的定时项', 'ok');
+        S.lastSchCheck = 0;
+        await tick(true);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'gen-report': {
+      const days = Number(el.dataset.days || 1);
+      try {
+        const r = await inv('report', { project_id: S.projectId, days });
+        const st = r.stats || {};
+        openModal(`<div class="modal" style="width:min(680px,92vw)"><h3>${days > 1 ? '周报' : '日报'} <span class="chip ${st.regress ? 'red' : ''}">${st.regress ? '成功率回归' : '正常'}</span></h3>
+          <div class="box prose" style="white-space:pre-wrap;max-height:56vh;overflow:auto;font-size:13px">${esc(r.text || '')}</div>
+          <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div></div>`);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'project-health': {
+      try {
+        const r = await inv('project_health', { project_id: S.projectId });
+        openModal(`<div class="modal" style="width:min(640px,92vw)"><h3>项目体检 <span class="chip ${r.issues ? 'red' : ''}">${r.issues ? r.issues + ' 项关注' : '健康'}</span></h3>
+          <div class="box prose" style="white-space:pre-wrap;max-height:56vh;overflow:auto;font-size:13px">${esc(r.text || '')}</div>
+          <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div></div>`);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'verify-backup': {
+      try {
+        const r = await inv('verify_backup');
+        const files = r.files || [];
+        openModal(`<div class="modal" style="width:min(620px,92vw)"><h3>备份一致性校验 <span class="chip ${r.bad ? 'red' : ''}">${r.bad ? r.bad + ' 份异常' : '全部通过'}</span></h3>
+          <div class="bk-list" style="max-height:50vh;overflow:auto">${files.length ? files.map((f) => `<div class="bk-row"><span class="mono">${esc(f.name)}</span><span>${fmtBytes(f.size)}</span><span class="chip ${f.ok ? '' : 'red'}">${f.ok ? '完整' : '损坏'}</span><span class="hint">${esc(relTimeStable(f.mtime))}</span></div>`).join('') : '<div class="hint">没有备份文件。</div>'}</div>
+          <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div></div>`);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
     case 'new-memory': openMemoryModal(); break;
     case 'scan-repo': {
       toast('正在扫描仓库…', 'ok');
@@ -1419,6 +1538,58 @@ async function act(name, el, ev) {
     case 'goto-memories': S.page = 'memories'; S.memFilter = 'active'; await tick(); break;
     case 'close-modal': closeModal(); break;
     case 'close-palette': closePalette(); break;
+    case 'decompose-task': {
+      toast('正在让模型拆解任务…', 'ok');
+      try {
+        const r = await inv('decompose_task', { task_id: id });
+        const list = r.tasks || [];
+        if (!list.length) { toast('模型没有返回可用的子任务', 'err'); break; }
+        S.splitProposal = { source: id, tasks: list };
+        openModal(`<div class="modal"><h3>拆卡建议 <span class="chip">${list.length} 个子任务</span></h3><div class="msub">确认后按顺序创建为子任务，后一个自动依赖前一个。</div>
+          <div style="max-height:50vh;overflow:auto">${list.map((x, i) => `<label style="display:flex;gap:8px;padding:8px 0;border-top:1px dashed var(--border)"><input type="checkbox" class="split-ck" data-idx="${i}" checked /><div><b>${i + 1}. ${esc(x.title)}</b><div class="page-sub">${esc(String(x.spec_md || '').slice(0, 200))}</div>${(x.acceptance || []).length ? `<div class="page-sub">验收：${esc((x.acceptance || []).join('；'))}</div>` : ''}</div></label>`).join('')}</div>
+          <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button type="button" class="btn primary" data-act="apply-split">创建子任务</button></div></div>`);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'apply-split': {
+      try {
+        const prop = S.splitProposal;
+        if (!prop) break;
+        const picked = Array.from(document.querySelectorAll('.split-ck:checked')).map((x) => prop.tasks[Number(x.dataset.idx)]);
+        if (!picked.length) { toast('至少选一个', 'err'); break; }
+        const r = await inv('apply_split', { task_id: prop.source, tasks: picked });
+        closeModal();
+        S.boot = await inv('bootstrap');
+        if (S.projectId) S.tasks = await inv('list_tasks', { project_id: S.projectId });
+        if (S.drawerId) S.detail = await inv('task_detail', { task_id: S.drawerId });
+        renderChrome(); renderMain(); if (S.drawerId) renderDrawer();
+        toast(`已创建 ${(r.created || []).length} 个子任务`, 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'ai-diagnose': {
+      toast('AI 诊断中…', 'ok');
+      try {
+        await inv('diagnose_task', { task_id: id });
+        S.detail = await inv('task_detail', { task_id: S.drawerId });
+        S.drawerTab = 'overview';
+        renderDrawer(); toast('诊断完成', 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'diag-to-task': {
+      try {
+        const d = S.detail;
+        const a = (d.artifacts || []).find((x) => x.kind === 'ai_diag');
+        const ft = (a && a.meta && a.meta.fix_task) || {};
+        if (!ft.title) break;
+        await inv('create_task', { project_id: d.task.project_id, parent_id: d.task.id, title: ft.title, spec_md: ft.spec_md || (a.meta.summary || ''), acceptance: [], role_id: d.task.role_id || 'role-dev', status: 'todo' });
+        S.boot = await inv('bootstrap');
+        if (S.projectId) S.tasks = await inv('list_tasks', { project_id: S.projectId });
+        renderChrome(); renderMain(); toast('已创建修复子任务', 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
     case 'palette-go': {
       const it = paletteItems()[Number(el.dataset.idx)];
       paletteGo(it);
@@ -1825,6 +1996,34 @@ function renderSettings() {
         <label class="check-line" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" name="auto_pre_review" ${st.auto_pre_review === 'true' ? 'checked' : ''}/> 进入待验收时自动跑 AI 预审</label>
         <div class="set-foot"><span class="grow"></span><button class="btn primary" type="submit">保存设置</button></div>
       </div>
+
+      <div class="set-card" id="scheduleCard">
+        <h3>定时计划</h3>
+        <div class="set-desc">到点自动执行，每个定时项每天只跑一次；应用开着时每分钟检查一次。${S.projectId ? '' : '先选一个项目。'}</div>
+        ${(S.schedules || []).length ? `<div class="bk-list">${S.schedules.map((x) => `<div class="bk-row"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="sch-ck" data-id="${esc(x.id)}" ${x.enabled ? 'checked' : ''}/><span>${esc(x.name || ({ daily_plan: '每日推进任务', daily_report: '生成日报', project_health: '项目体检' }[x.kind] || x.kind))}</span></label><span class="mono">${esc(x.time_of_day || '09:00')}</span><span class="hint">${x.last_run_at ? esc(relTimeStable(x.last_run_at)) : '未运行'}</span><button type="button" class="btn ghost sm" data-act="del-schedule" data-id="${esc(x.id)}">删除</button></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有定时项。</div>'}
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>类型</label><select class="inp" id="schKind"><option value="daily_plan">每日推进任务</option><option value="daily_report">生成日报</option><option value="project_health">项目体检</option></select></div>
+          <div class="field"><label>执行时间 <span class="hint">HH:MM（本地时间）</span></label><input class="inp mono" id="schTime" value="09:00" /></div>
+          <div class="field"><label>名称 <span class="hint">可留空</span></label><input class="inp" id="schName" placeholder="例如：每日推进" /></div>
+          <div class="field"><label>目标 / 说明 <span class="hint">daily_plan 时作为子任务简报</span></label><input class="inp" id="schGoal" placeholder="可选" /></div>
+        </div>
+        <div class="set-foot">
+          <button type="button" class="btn sm" data-act="run-schedules">${IC.pulse} 立即检查到点项</button>
+          <span class="grow"></span>
+          <button type="button" class="btn primary sm" data-act="add-schedule">添加定时项</button>
+        </div>
+      </div>
+
+      <div class="set-card">
+        <h3>报告与体检</h3>
+        <div class="set-desc">基于本地数据统计；成功率较上周期下降超过 10 个百分点会自动标出回归。</div>
+        <div class="set-foot" style="justify-content:flex-start">
+          <button type="button" class="btn sm" data-act="gen-report" data-days="1">生成日报</button>
+          <button type="button" class="btn sm" data-act="gen-report" data-days="7">生成周报</button>
+          <button type="button" class="btn sm" data-act="project-health">项目体检</button>
+          <button type="button" class="btn sm" data-act="verify-backup">备份一致性校验</button>
+        </div>
+      </div>
     </form>
   </div>`;
 }
@@ -1849,6 +2048,14 @@ function bind() {
       localStorage.setItem('flc.project', S.projectId);
       resetChatState();
       await tick();
+    } else if (e.target.classList && e.target.classList.contains('sch-ck')) {
+      const sid = e.target.dataset.id;
+      const cur = (S.schedules || []).find((x) => x.id === sid) || {};
+      try {
+        await inv('upsert_schedule', { id: sid, project_id: S.projectId, name: cur.name || '', kind: cur.kind, time_of_day: cur.time_of_day || '09:00', goal: cur.goal || '', enabled: e.target.checked });
+        S.schedules = await inv('list_schedules', { project_id: S.projectId });
+        renderMain();
+      } catch (err) { toast(String(err.message || err), 'err'); }
     } else if (e.target.id === 'autoToggle') {
       try { await inv('set_auto_dispatch', { on: e.target.checked }); toast(e.target.checked ? '自动派发已开' : '自动派发已关', 'ok'); await tick(); } catch (err) { toast(String(err), 'err'); }
     }

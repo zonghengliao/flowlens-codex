@@ -77,6 +77,75 @@ fn scan_repo(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn failure_fingerprints(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    Ok(state.failure_fingerprints(&s(&payload, "project_id")))
+}
+
+#[tauri::command]
+fn alerts(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    Ok(state.alerts(&s(&payload, "project_id")))
+}
+
+#[tauri::command]
+fn diagnose_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.diagnose_task(&s(&payload, "task_id"))
+}
+
+#[tauri::command]
+fn decompose_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.decompose_task(&s(&payload, "task_id"))
+}
+
+#[tauri::command]
+fn apply_split(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    let src = s(&payload, "task_id");
+    let tasks = payload
+        .get("tasks")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    state.apply_split(&src, &tasks)
+}
+
+#[tauri::command]
+fn list_schedules(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    Ok(state.list_schedules(&s(&payload, "project_id")))
+}
+
+#[tauri::command]
+fn upsert_schedule(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.upsert_schedule(&payload)
+}
+
+#[tauri::command]
+fn delete_schedule(state: State<Engine>, payload: Value) -> Result<(), String> {
+    state.delete_schedule(&s(&payload, "id"))
+}
+
+#[tauri::command]
+fn run_due_schedules(state: State<Engine>) -> Result<Value, String> {
+    state.run_due_schedules()
+}
+
+#[tauri::command]
+fn report(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.report(
+        &s(&payload, "project_id"),
+        payload.get("days").and_then(|v| v.as_i64()).unwrap_or(1),
+    )
+}
+
+#[tauri::command]
+fn project_health(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.project_health(&s(&payload, "project_id"))
+}
+
+#[tauri::command]
+fn verify_backup(state: State<Engine>) -> Result<Value, String> {
+    state.verify_backup()
+}
+
+#[tauri::command]
 fn task_diff(state: State<Engine>, payload: Value) -> Result<Value, String> {
     Ok(state.task_diff(&s(&payload, "task_id")))
 }
@@ -385,6 +454,18 @@ pub fn run() {
             dispatch_task,
             search_all,
             scan_repo,
+            failure_fingerprints,
+            decompose_task,
+            apply_split,
+            list_schedules,
+            upsert_schedule,
+            delete_schedule,
+            run_due_schedules,
+            report,
+            project_health,
+            verify_backup,
+            alerts,
+            diagnose_task,
             task_diff,
             pre_review,
             merge_similar_memories,
@@ -562,19 +643,30 @@ mod tests {
     fn dependency_unlocks_ready_on_done() {
         let _g = serial();
         let (eng, dir) = mem_engine();
-        let repo = std::env::current_dir().unwrap().to_string_lossy().to_string();
+        let repo = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         {
             let c = eng.db.lock().unwrap();
             c.execute("INSERT INTO projects(id,name,repo_path,default_branch,created_at,updated_at) VALUES('p1','proj',?,'main',1,1)", rusqlite::params![repo]).unwrap();
         }
-        let a = eng.create_task(&json!({"project_id":"p1","title":"A"})).unwrap();
+        let a = eng
+            .create_task(&json!({"project_id":"p1","title":"A"}))
+            .unwrap();
         let aid = a["id"].as_str().unwrap().to_string();
-        let b = eng.create_task(&json!({"project_id":"p1","title":"B","depends_on":[aid]})).unwrap();
+        let b = eng
+            .create_task(&json!({"project_id":"p1","title":"B","depends_on":[aid]}))
+            .unwrap();
         let bid = b["id"].as_str().unwrap().to_string();
         assert_eq!(eng.task_detail(&bid).unwrap()["task"]["status"], "todo");
         {
             let c = eng.db.lock().unwrap();
-            c.execute("UPDATE tasks SET status='review' WHERE id=?", rusqlite::params![aid]).unwrap();
+            c.execute(
+                "UPDATE tasks SET status='review' WHERE id=?",
+                rusqlite::params![aid],
+            )
+            .unwrap();
         }
         eng.review_task_force(&aid, true, "ok", true).unwrap();
         let bdet = eng.task_detail(&bid).unwrap();
@@ -582,6 +674,63 @@ mod tests {
         assert_eq!(bdet["dependencies"].as_array().unwrap().len(), 1);
         let adet = eng.task_detail(&aid).unwrap();
         assert_eq!(adet["dependents"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schedules_report_health_and_backup_work() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute("INSERT INTO projects(id,name,repo_path,default_branch,created_at,updated_at) VALUES('p1','proj',?,'main',1,1)", rusqlite::params![repo]).unwrap();
+        }
+        // 定时项：00:00 一定已到点；应用后应创建一张每日计划任务且不重复触发
+        let sch = eng.upsert_schedule(&json!({"project_id":"p1","name":"每日推进","kind":"daily_plan","time_of_day":"00:00","goal":"推进当前优先级最高的工作"})).unwrap();
+        let sid = sch["id"].as_str().unwrap().to_string();
+        let bad = eng
+            .upsert_schedule(&json!({"project_id":"p1","kind":"daily_plan","time_of_day":"25:99"}));
+        assert!(bad.is_err(), "非法时间应被拒绝");
+        let ran = eng.run_due_schedules().unwrap();
+        assert_eq!(ran["ran"].as_array().unwrap().len(), 1);
+        let again = eng.run_due_schedules().unwrap();
+        assert_eq!(
+            again["ran"].as_array().unwrap().len(),
+            0,
+            "同一天不应重复触发"
+        );
+        let list = eng.list_schedules("p1");
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert!(list[0]["last_run_at"].as_i64().unwrap_or(0) > 0);
+        let n_plan: i64 = eng
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE project_id='p1' AND title LIKE '%每日推进%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_plan, 1, "到点应创建一张每日计划任务");
+        // 日报 / 体检 / 备份校验
+        let rep = eng.report("p1", 1).unwrap();
+        assert!(rep["text"].as_str().unwrap_or("").contains("报告"));
+        assert!(rep["stats"]["days"] == 1);
+        let h = eng.project_health("p1").unwrap();
+        assert!(h["text"].as_str().unwrap_or("").contains("项目体检"));
+        let vb = eng.verify_backup().unwrap();
+        assert!(vb["files"].is_array());
+        let deleted = eng.delete_schedule(&sid);
+        assert!(deleted.is_ok());
+        assert_eq!(eng.list_schedules("p1").as_array().unwrap().len(), 0);
+        // 告警与指纹接口可调用
+        assert!(eng.alerts("p1")["alerts"].is_array());
+        assert!(eng.failure_fingerprints("p1")["clusters"].is_array());
         let _ = std::fs::remove_dir_all(dir);
     }
 
