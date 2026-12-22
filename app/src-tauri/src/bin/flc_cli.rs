@@ -292,6 +292,8 @@ fn main() {
             )
             .map(|_| json!({"ok": true}))
         }
+        "search" => Ok(eng.search_all(&arg(&args, "--q").unwrap_or_default())),
+        "scan-repo" => eng.scan_repo(&arg(&args, "--project").unwrap_or_default()),
         "task-diff" => Ok(eng.task_diff(&arg(&args, "--id").unwrap_or_default())),
         "pre-review" => eng.pre_review(&arg(&args, "--id").unwrap_or_default()),
         "merge-memories" => Ok(eng.merge_similar_candidates(&arg(&args, "--project").unwrap_or_default())),

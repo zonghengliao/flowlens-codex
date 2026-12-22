@@ -742,17 +742,91 @@ function renderMemory() {
     return `<div class="mem ${esc(m.status)}">
       <div class="mh"><span class="chip ${m.status === 'candidate' ? 'amber' : m.status === 'active' ? 'cyan' : ''}">${memKindLabel(m.kind)}</span><span class="mtitle">${esc(m.title)}</span>${m.pinned ? '<span class="chip pink">置顶</span>' : ''}</div>
       <div class="mcontent">${esc(m.content)}</div>
-      <div class="mfoot"><span>${m.scope === 'global' ? '全局' : '项目'}</span><span>置信 ${Math.round((m.confidence || 0) * 100)}%</span><span>被引用 ${m.use_count || 0} 次</span><span>${esc(relTimeStable(m.updated_at || m.created_at))}</span></div>
+      <div class="mfoot"><span>${m.scope === 'global' ? '全局' : '项目'}</span><span>置信 ${Math.round((m.confidence || 0) * 100)}%</span><span>被引用 ${m.use_count || 0} 次</span><span>有效分 ${Number(m.decay_score || 0).toFixed(2)}</span>${m.supersedes_id ? '<span class="chip violet">取代旧版本</span>' : ''}<span>${esc(relTimeStable(m.updated_at || m.created_at))}</span></div>
       <div class="macts">${acts}</div>
     </div>`;
   }).join('') || `<div class="glass empty" style="grid-column:1/-1;padding:50px 20px">这里空着。候选记忆可从任务交接包里一键沉淀，或点右上角手动添加。</div>`;
 
   return `<div class="page">
     <div class="page-head"><div><h1 class="page-title">记忆<span class="grad">库</span></h1><div class="page-sub">先进候选，人工审校后生效；生效记忆会在派发任务时装入上下文包</div></div>
-    <div class="head-actions"><button class="btn ghost" data-act="import-memory-md">${IC.file || IC.plus} 导入 Markdown</button><button class="btn primary" data-act="new-memory">${IC.plus} 新记忆</button></div></div>
+    <div class="head-actions"><button class="btn ghost" data-act="merge-memories">合并相似候选</button><button class="btn ghost" data-act="import-memory-md">${IC.file || IC.plus} 导入 Markdown</button><button class="btn primary" data-act="new-memory">${IC.plus} 新记忆</button></div></div>
     <div class="filter-row"><input id="memSearch" class="inp board-search" placeholder="搜索记忆标题 / 内容…" value="${esc(S.memQ || '')}" />${filters.map(([k, l]) => `<button class="fchip ${S.memFilter === k ? 'on' : ''}" data-act="mem-filter" data-f="${k}">${l}</button>`).join('')}</div>
     <div class="cards">${cards}</div>
   </div>`;
+}
+
+// ---------- B1 命令面板（⌘P / Ctrl+P） ----------
+
+const PAL_CMDS = [
+  ['总览', 'overview'], ['任务看板', 'board'], ['对话', 'chat'], ['审批', 'approvals'],
+  ['记忆库', 'memory'], ['角色', 'roles'], ['活动', 'activity'], ['设置', 'settings'],
+];
+
+function paletteItems() {
+  const p = S.palette || {};
+  const q = (p.q || '').trim().toLowerCase();
+  const out = [];
+  for (const [label, page] of PAL_CMDS) {
+    if (!q || label.toLowerCase().includes(q) || page.includes(q)) out.push({ type: 'cmd', label, page });
+  }
+  const res = p.res;
+  if (res) {
+    for (const t of res.tasks || []) out.push({ type: 'task', id: t.id, label: t.title, sub: `任务 · ${t.project_name || ''} · ${t.status}` });
+    for (const m of res.memories || []) out.push({ type: 'memory', id: m.id, label: m.title, sub: `记忆 · ${m.status} · ${String(m.content || '').slice(0, 60)}` });
+    for (const pr of res.projects || []) out.push({ type: 'project', id: pr.id, label: pr.name, sub: '项目' });
+  }
+  return out;
+}
+
+function openPalette() {
+  S.palette = { open: true, q: '', res: null, idx: 0 };
+  renderPalette();
+  const el = document.getElementById('paletteInput');
+  if (el) el.focus();
+}
+
+function closePalette() {
+  if (S.palette) S.palette.open = false;
+  const w = document.getElementById('paletteWrap');
+  if (w) w.innerHTML = '';
+}
+
+function renderPalette() {
+  const w = document.getElementById('paletteWrap');
+  if (!w || !S.palette || !S.palette.open) return;
+  w.innerHTML = `<div class="palette-mask" data-act="close-palette"></div><div class="palette glass-strong"><input id="paletteInput" class="palette-inp" placeholder="跳转页面、搜索任务 / 记忆 / 项目…" value="${esc(S.palette.q || '')}" autocomplete="off" /><div id="paletteList" class="palette-list"></div><div class="palette-foot">↑↓ 选择 · Enter 打开 · Esc 关闭</div></div>`;
+  renderPaletteResults();
+}
+
+function paintPaletteSel() {
+  const list = document.getElementById('paletteList');
+  if (!list) return;
+  for (const el of list.querySelectorAll('.pal-item')) el.classList.toggle('on', Number(el.dataset.idx) === S.palette.idx);
+}
+
+function renderPaletteResults() {
+  const list = document.getElementById('paletteList');
+  if (!list || !S.palette) return;
+  const items = paletteItems();
+  if (S.palette.idx >= items.length) S.palette.idx = 0;
+  list.innerHTML = items.map((it, i) => `<div class="pal-item ${i === S.palette.idx ? 'on' : ''}" data-idx="${i}" data-act="palette-go" data-type="${it.type}" data-id="${esc(it.id || it.page || '')}"><div class="pal-t">${it.type === 'cmd' ? '⌘' : it.type === 'task' ? '▣' : it.type === 'memory' ? '◆' : '▤'} ${esc(it.label)}</div><div class="pal-s">${esc(it.sub || '')}</div></div>`).join('') || '<div class="pal-empty">没有匹配结果</div>';
+  const q = (S.palette.q || '').trim();
+  if (q && !S.palette.loading) {
+    S.palette.loading = true;
+    inv('search_all', { q }).then((r) => {
+      S.palette.loading = false;
+      if (S.palette && S.palette.open && S.palette.q === q) { S.palette.res = r; renderPaletteResults(); }
+    }).catch(() => { S.palette.loading = false; });
+  }
+}
+
+async function paletteGo(it) {
+  if (!it) return;
+  closePalette();
+  if (it.type === 'cmd') { S.page = it.page; await tick(); return; }
+  if (it.type === 'task') { S.page = 'board'; await tick(); S.drawerId = it.id; S.drawerTab = 'overview'; S.detail = null; try { S.detail = await inv('task_detail', { task_id: it.id }); renderDrawer(); } catch (e) { toast(e.message || String(e), 'err'); } return; }
+  if (it.type === 'memory') { S.page = 'memory'; S.memFilter = 'all'; S.memQ = ''; await tick(); return; }
+  if (it.type === 'project') { S.projectId = it.id; localStorage.setItem('flc.project', it.id); S.boot = await inv('bootstrap'); S.page = 'board'; await tick(); return; }
 }
 
 // ---------- 角色 ----------
@@ -985,10 +1059,10 @@ function openProjectModal(p = null) {
     </div>
     <div class="form-row">
       <div class="field"><label>默认分支</label><input class="inp mono" name="default_branch" value="${esc((p && p.default_branch) || 'main')}" placeholder="main" /></div>
-      <div class="field"></div>
+      <div class="field"><label>项目 token 预算 <span class="hint">0 = 不限制</span></label><input class="inp mono" name="budget_tokens" value="${esc((p && p.budget_tokens) || '')}" placeholder="例如 2000000" /></div>
     </div>
     <div class="field"><label>项目规约 <span class="hint">会注入每次任务上下文</span></label><textarea class="inp" name="conventions_md" rows="3" placeholder="代码风格、禁区、常用命令…">${v('conventions_md')}</textarea></div>
-    <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">${edit ? '保存修改' : '登记项目'}</button></div>
+    <div class="mfoot">${edit ? '<button type="button" class="btn ghost" data-act="scan-repo" data-id="' + esc(p.id) + '">扫描仓库生成规约</button>' : ''}<span class="grow"></span><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">${edit ? '保存修改' : '登记项目'}</button></div>
   </form>`);
 }
 
@@ -1013,6 +1087,7 @@ function openTaskModal(parentId = '', opts = {}) {
     <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3" placeholder="构建通过&#10;单测全绿&#10;页面可打开">${esc(acc)}</textarea></div>
     <div class="form-row">
       <div class="field"><label>验证命令 <span class="hint">可选，覆盖项目默认</span></label><input class="inp mono" name="verify_cmd" value="${esc(src.verify_cmd || '')}" placeholder="如 cargo test --lib" /></div>
+      <div class="field"><label>本次运行 token 预算 <span class="hint">可选</span></label><input class="inp mono" name="budget_tokens" value="${esc(src.budget_tokens || '')}" placeholder="0 = 不限制" /></div>
       ${edit ? '' : `<div class="field"><label>初始状态</label><select class="inp" name="status"><option value="todo" ${stVal === 'todo' ? 'selected' : ''}>待办</option><option value="ready" ${stVal === 'ready' ? 'selected' : ''}>就绪</option></select></div>`}
     </div>
     <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">${edit ? '保存修改' : '创建任务'}</button></div>
@@ -1072,6 +1147,7 @@ function openMemoryModal(prefill = {}) {
     </div>
     <div class="field"><label>内容</label><textarea class="inp" name="content" rows="7" required>${esc(prefill.content || '')}</textarea></div>
     <input type="hidden" name="task_id" value="${esc(prefill.task_id || '')}" />
+    <div class="field"><label>取代已有记忆 <span class="hint">可选：保存后旧条目自动标为「已取代」</span></label><select class="inp" name="supersedes_id"><option value="">不取代</option>${(S.memories || []).filter((m) => ['active', 'candidate'].includes(m.status)).map((m) => `<option value="${esc(m.id)}">${esc(m.title)}</option>`).join('')}</select></div>
     <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">取消</button><button class="btn primary" type="submit">存入候选区</button></div>
   </form>`);
 }
@@ -1099,7 +1175,7 @@ async function submitForm(form) {
   const fd = new FormData(form);
   const g = (k) => String(fd.get(k) ?? '').trim();
   if (f === 'project') {
-    const data = { name: g('name'), repo_path: g('repo_path'), description: g('description'), build_cmd: g('build_cmd'), test_cmd: g('test_cmd'), conventions_md: g('conventions_md'), default_branch: g('default_branch') };
+    const data = { name: g('name'), repo_path: g('repo_path'), description: g('description'), build_cmd: g('build_cmd'), test_cmd: g('test_cmd'), conventions_md: g('conventions_md'), default_branch: g('default_branch'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null };
     if (form.dataset.id) {
       await inv('update_project', { ...data, id: form.dataset.id });
       S.projects = await inv('list_projects');
@@ -1117,12 +1193,12 @@ async function submitForm(form) {
   } else if (f === 'task') {
     const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
     if (form.dataset.id) {
-      await inv('update_task', { id: form.dataset.id, title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd') });
+      await inv('update_task', { id: form.dataset.id, title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null });
       closeModal(); toast('任务已更新', 'ok');
       S.detail = await inv('task_detail', { task_id: form.dataset.id }).catch(() => S.detail);
       await tick();
     } else {
-      await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), status: g('status') });
+      await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, status: g('status') });
       closeModal(); toast('任务已创建', 'ok');
       await tick();
     }
@@ -1136,7 +1212,7 @@ async function submitForm(form) {
     closeModal();
     toast(r.updated ? '同名模板已覆盖更新' : '已存为模板', 'ok');
   } else if (f === 'memory') {
-    await inv('add_memory', { scope: 'project', scope_id: S.projectId, kind: g('kind'), title: g('title'), content: g('content'), status: 'candidate', source_run_id: '' });
+    await inv('add_memory', { scope: 'project', scope_id: S.projectId, kind: g('kind'), title: g('title'), content: g('content'), status: 'candidate', source_run_id: '', supersedes_id: g('supersedes_id') });
     closeModal(); toast('已存入候选记忆', 'ok');
     S.memFilter = 'candidate';
     await tick();
@@ -1316,9 +1392,35 @@ async function act(name, el, ev) {
       break;
     }
     case 'new-memory': openMemoryModal(); break;
+    case 'scan-repo': {
+      toast('正在扫描仓库…', 'ok');
+      try {
+        const r = await inv('scan_repo', { project_id: id });
+        S.scanResult = r;
+        toast(`扫描完成：生成 ${r.created || 0} 条记忆候选，建议验证命令 ${r.suggest_test_cmd || '（未识别）'}`, 'ok');
+        S.projects = await inv('list_projects');
+        await tick();
+        if (S.projects.length) openProjectModal(S.projects.find((p) => p.id === id) || null);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'merge-memories': {
+      try {
+        const r = await inv('merge_similar_candidates', { project_id: S.projectId });
+        S.memories = await inv('memories', { project_id: S.projectId });
+        await tick(); toast(`已合并 ${r.merged || 0} 条重复候选`, 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
     case 'import-memory-md': openImportMdModal(); break;
     case 'goto-memories': S.page = 'memories'; S.memFilter = 'active'; await tick(); break;
     case 'close-modal': closeModal(); break;
+    case 'close-palette': closePalette(); break;
+    case 'palette-go': {
+      const it = paletteItems()[Number(el.dataset.idx)];
+      paletteGo(it);
+      break;
+    }
     case 'confirm-yes': { const r = _confirmResolve; _confirmResolve = null; S.modal = null; const w = document.getElementById('modalWrap'); w.className = ''; w.innerHTML = ''; if (r) r(true); break; }
     case 'confirm-no': closeModal(); break;
     case 'goto-approvals': S.page = 'approvals'; S.approvalsDismissed = false; await refreshPageData(); renderChrome(); renderMain(); break;
@@ -1765,6 +1867,15 @@ function bind() {
       if (el2) { el2.focus(); el2.setSelectionRange(pos, pos); }
     }
   });
+  document.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'paletteInput') {
+      const pos = e.target.selectionStart;
+      if (!S.palette) S.palette = { q: '' };
+      S.palette.q = e.target.value;
+      S.palette.idx = 0;
+      renderPaletteResults();
+    }
+  });
   document.addEventListener('keydown', (e) => {
     if (e.target && e.target.id === 'chatInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
@@ -1774,6 +1885,7 @@ function bind() {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
       const k = (e.key || '').toLowerCase();
       const typing = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable);
+      if (k === 'p' && !typing) { e.preventDefault(); openPalette(); return; }
       if (k === 'n' && !typing && S.projects.length && !S.modal) { e.preventDefault(); openTaskModal(); return; }
       if (k === 'k' && !typing) {
         e.preventDefault();
@@ -1781,6 +1893,13 @@ function bind() {
         tick().then(() => { const el = document.getElementById('boardSearch'); if (el) { el.focus(); el.select(); } });
         return;
       }
+    }
+    if (S.palette && S.palette.open) {
+      const items = paletteItems();
+      if (e.key === 'Escape') { e.preventDefault(); closePalette(); return; }
+      if (e.key === 'ArrowDown') { e.preventDefault(); S.palette.idx = (S.palette.idx + 1) % Math.max(items.length, 1); paintPaletteSel(); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); S.palette.idx = (S.palette.idx - 1 + items.length) % Math.max(items.length, 1); paintPaletteSel(); return; }
+      if (e.key === 'Enter') { e.preventDefault(); const it = items[S.palette.idx]; if (it) paletteGo(it); return; }
     }
     if (e.key === 'Escape') {
       const mw = document.getElementById('modalWrap');

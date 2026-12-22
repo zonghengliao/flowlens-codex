@@ -267,6 +267,18 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
                 .map_err(|e| format!("升级 {tbl} 失败: {e}"))?;
         }
     }
+        // B1：FTS5 全文索引（外部内容表 + 触发器保持同步；启动时重建一次保证一致）
+    let fts = "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, content, key, content='memories', content_rowid='rowid');
+CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid,title,content,key) VALUES(new.rowid,new.title,new.content,new.key); END;
+CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,title,content,key) VALUES('delete',old.rowid,old.title,old.content,old.key); END;
+CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,title,content,key) VALUES('delete',old.rowid,old.title,old.content,old.key); INSERT INTO memories_fts(rowid,title,content,key) VALUES(new.rowid,new.title,new.content,new.key); END;
+CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(title, spec_md, content='tasks', content_rowid='rowid');
+CREATE TRIGGER IF NOT EXISTS tasks_fts_ai AFTER INSERT ON tasks BEGIN INSERT INTO tasks_fts(rowid,title,spec_md) VALUES(new.rowid,new.title,new.spec_md); END;
+CREATE TRIGGER IF NOT EXISTS tasks_fts_ad AFTER DELETE ON tasks BEGIN INSERT INTO tasks_fts(tasks_fts,rowid,title,spec_md) VALUES('delete',old.rowid,old.title,old.spec_md); END;
+CREATE TRIGGER IF NOT EXISTS tasks_fts_au AFTER UPDATE ON tasks BEGIN INSERT INTO tasks_fts(tasks_fts,rowid,title,spec_md) VALUES('delete',old.rowid,old.title,old.spec_md); INSERT INTO tasks_fts(rowid,title,spec_md) VALUES(new.rowid,new.title,new.spec_md); END;";
+    let _ = conn.execute_batch(fts);
+    let _ = conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')", []);
+    let _ = conn.execute("INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild')", []);
     Ok(())
 }
 

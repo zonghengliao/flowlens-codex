@@ -496,6 +496,11 @@ impl Engine {
                 for x in rows.flatten() { out.push(x); }
             }
         }
+        for pr in out.iter_mut() {
+            if let Some(pid) = pr["id"].as_str() {
+                pr["budget_tokens"] = json!(c.query_row("SELECT budget_tokens FROM projects WHERE id=?", params![pid], |r| r.get::<_, Option<i64>>(0)).ok().flatten());
+            }
+        }
         json!(out)
     }
 
@@ -528,12 +533,13 @@ impl Engine {
         let id = new_id("prj");
         let c = self.db.lock().unwrap();
         c.execute(
-            "INSERT INTO projects(id,name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO projects(id,name,description,repo_path,default_branch,build_cmd,test_cmd,conventions_md,budget_tokens,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![id, name, p.get("description").and_then(|v| v.as_str()).unwrap_or(""), repo,
                 p.get("default_branch").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("main"),
                 p.get("build_cmd").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("test_cmd").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("conventions_md").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("budget_tokens").and_then(|v| v.as_i64()),
                 now(), now()],
         ).map_err(|e| format!("创建项目失败: {e}"))?;
         db::audit(
@@ -601,8 +607,8 @@ impl Engine {
             branch
         };
         c.execute(
-            "UPDATE projects SET name=?,description=?,repo_path=?,default_branch=?,build_cmd=?,test_cmd=?,conventions_md=?,updated_at=? WHERE id=?",
-            params![name, desc, repo, branch, build, test, conv, now(), id],
+            "UPDATE projects SET name=?,description=?,repo_path=?,default_branch=?,build_cmd=?,test_cmd=?,conventions_md=?,budget_tokens=?,updated_at=? WHERE id=?",
+            params![name, desc, repo, branch, build, test, conv, p.get("budget_tokens").and_then(|v| v.as_i64()), now(), id],
         )
         .map_err(|e| format!("更新项目失败: {e}"))?;
         db::audit(
@@ -848,9 +854,12 @@ impl Engine {
         if fields.is_empty() {
             return Err("没有要修改的字段".into());
         }
+        if p.get("budget_tokens").is_some() {
+            fields.push("budget_tokens");
+        }
         c.execute(
-            "UPDATE tasks SET title=?,spec_md=?,acceptance_json=?,verify_cmd=?,role_id=?,updated_at=? WHERE id=?",
-            params![title, spec, acceptance, verify, role, now(), id],
+            "UPDATE tasks SET title=?,spec_md=?,acceptance_json=?,verify_cmd=?,role_id=?,budget_tokens=COALESCE(?,budget_tokens),updated_at=? WHERE id=?",
+            params![title, spec, acceptance, verify, role, p.get("budget_tokens").and_then(|v| v.as_i64()), now(), id],
         )
         .map_err(|e| format!("保存失败: {e}"))?;
         db::event(
@@ -2928,6 +2937,132 @@ impl Engine {
 
     // ---------- 详情 ----------
 
+    /// B1：全文搜索（任务 + 记忆走 FTS5，项目走 LIKE）；查询词按空格拆词，全部命中
+    pub fn search_all(&self, q: &str) -> Value {
+        let q = q.trim();
+        if q.is_empty() {
+            return json!({"q": "", "tasks": [], "memories": [], "projects": []});
+        }
+        let c = self.db.lock().unwrap();
+        let toks: Vec<String> = q.split_whitespace().take(8).map(|t| format!("\"{}\"*", t.replace('"', " "))).collect();
+        let fts_q = toks.join(" AND ");
+        let mut tasks = Vec::new();
+        let mut memories = Vec::new();
+        let mut projects = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT t.id,t.title,t.status,t.project_id,p.name FROM tasks_fts f JOIN tasks t ON t.rowid=f.rowid LEFT JOIN projects p ON p.id=t.project_id WHERE tasks_fts MATCH ? AND t.deleted_at IS NULL ORDER BY rank LIMIT 10") {
+            if let Ok(rows) = st.query_map(params![fts_q], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2), "project_id": db::row_str(r,3), "project_name": db::row_str(r,4)}))) {
+                for x in rows.flatten() { tasks.push(x); }
+            }
+        }
+        if let Ok(mut st) = c.prepare("SELECT m.id,m.title,m.content,m.kind,m.status,m.scope_id,p.name FROM memories_fts f JOIN memories m ON m.rowid=f.rowid LEFT JOIN projects p ON p.id=m.scope_id WHERE memories_fts MATCH ? ORDER BY rank LIMIT 10") {
+            if let Ok(rows) = st.query_map(params![fts_q], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "content": db::row_str(r,2), "kind": db::row_str(r,3), "status": db::row_str(r,4), "scope_id": db::row_str(r,5), "project_name": db::row_str(r,6)}))) {
+                for x in rows.flatten() { memories.push(x); }
+            }
+        }
+        let like = format!("%{}%", q.replace('%', ""));
+        if let Ok(mut st) = c.prepare("SELECT id,name,description FROM projects WHERE deleted_at IS NULL AND (name LIKE ?1 OR description LIKE ?1) LIMIT 6") {
+            if let Ok(rows) = st.query_map(params![like], |r| Ok(json!({"id": db::row_str(r,0), "name": db::row_str(r,1), "description": db::row_str(r,2)}))) {
+                for x in rows.flatten() { projects.push(x); }
+            }
+        }
+        json!({"q": q, "tasks": tasks, "memories": memories, "projects": projects})
+    }
+
+    /// B3：扫描项目仓库，生成项目规约与初始记忆候选（规则抽取，不调模型）
+    pub fn scan_repo(&self, project_id: &str) -> Result<Value, String> {
+        let (repo, name) = {
+            let c = self.db.lock().unwrap();
+            c.query_row("SELECT repo_path, name FROM projects WHERE id=? AND deleted_at IS NULL", params![project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|_| "项目不存在".to_string())?
+        };
+        let root = PathBuf::from(&repo);
+        if !root.is_dir() { return Err(format!("仓库目录不存在: {repo}")); }
+        let mut entries: Vec<String> = std::fs::read_dir(&root).map(|it| it.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| !n.starts_with(".git")).collect()).unwrap_or_default();
+        entries.sort();
+        let mut lang_counts = std::collections::BTreeMap::<String, i32>::new();
+        fn walk(dir: &Path, depth: u8, counts: &mut std::collections::BTreeMap<String, i32>) {
+            if depth == 0 { return; }
+            if let Ok(it) = std::fs::read_dir(dir) {
+                for e in it.flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n.starts_with('.') || n == "node_modules" || n == "target" || n == "dist" { continue; }
+                    let p = e.path();
+                    if p.is_dir() { walk(&p, depth - 1, counts); }
+                    else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
+                        *counts.entry(ext.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        walk(&root, 3, &mut lang_counts);
+        let mut langs: Vec<(String, i32)> = lang_counts.into_iter().collect();
+        langs.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_langs: Vec<String> = langs.iter().take(6).map(|(k, v)| format!("{k}({v})")).collect();
+        let readme = ["README.md", "README.MD", "readme.md", "README"].iter().map(|f| root.join(f)).find(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let mut build_cmd = String::new();
+        let mut test_cmd = String::new();
+        let mut toolchain = Vec::new();
+        if let Ok(s) = std::fs::read_to_string(root.join("Cargo.toml")) {
+            toolchain.push("Rust / Cargo".to_string());
+            if test_cmd.is_empty() { test_cmd = "cargo test".into(); }
+            if build_cmd.is_empty() { build_cmd = "cargo build".into(); }
+            let _ = s;
+        }
+        if let Ok(s) = std::fs::read_to_string(root.join("package.json")) {
+            toolchain.push("Node.js".to_string());
+            if test_cmd.is_empty() { test_cmd = if s.contains("\"test\"") { "pnpm test".into() } else { String::new() }; }
+            if build_cmd.is_empty() && s.contains("\"build\"") { build_cmd = "pnpm build".into(); }
+        }
+        if root.join("go.mod").is_file() { toolchain.push("Go".to_string()); if test_cmd.is_empty() { test_cmd = "go test ./...".into(); } }
+        if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() { toolchain.push("Python".to_string()); }
+        let log = git_out(&root, &["log", "--oneline", "-5"]).unwrap_or_default();
+        let mut conv = String::new();
+        conv.push_str(&format!("# {name} · 项目规约（自动扫描）\n\n"));
+        conv.push_str(&format!("## 概览\n仓库 `{repo}`；主要文件类型：{}；工具链：{}。\n\n", top_langs.join("、"), if toolchain.is_empty() { "未识别".into() } else { toolchain.join("、") }));
+        conv.push_str(&format!("## 顶层结构\n{}\n\n", entries.iter().take(30).map(|e| format!("- {e}")).collect::<Vec<_>>().join("\n")));
+        if !test_cmd.is_empty() || !build_cmd.is_empty() {
+            conv.push_str(&format!("## 构建与验证\n- 构建：{}\n- 验证：{}\n\n", if build_cmd.is_empty() { "—" } else { &build_cmd }, if test_cmd.is_empty() { "—" } else { &test_cmd }));
+        }
+        if !readme.trim().is_empty() {
+            let excerpt: String = readme.chars().take(1200).collect();
+            conv.push_str(&format!("## README 摘录\n{}\n\n", excerpt.trim()));
+        }
+        if !log.trim().is_empty() {
+            conv.push_str(&format!("## 最近提交\n```\n{}\n```\n", log.trim()));
+        }
+        let c = self.db.lock().unwrap();
+        let ts = now();
+        let cur_test: String = c.query_row("SELECT test_cmd FROM projects WHERE id=?", params![project_id], |r| r.get(0)).unwrap_or_default();
+        if cur_test.trim().is_empty() && !test_cmd.is_empty() {
+            let _ = c.execute("UPDATE projects SET test_cmd=?, updated_at=? WHERE id=?", params![test_cmd, ts, project_id]);
+        }
+        let cur_build: String = c.query_row("SELECT build_cmd FROM projects WHERE id=?", params![project_id], |r| r.get(0)).unwrap_or_default();
+        if cur_build.trim().is_empty() && !build_cmd.is_empty() {
+            let _ = c.execute("UPDATE projects SET build_cmd=?, updated_at=? WHERE id=?", params![build_cmd, ts, project_id]);
+        }
+        let mut created = 0;
+        let mut put = |key: &str, kind: &str, title: String, content: String, conf: f64, created: &mut i32| {
+            let exists: i64 = c.query_row("SELECT COUNT(*) FROM memories WHERE key=? AND scope_id=?", params![key, project_id], |r| r.get(0)).unwrap_or(0);
+            if exists == 0 {
+                let _ = c.execute(
+                    "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![new_id("mem"), "project", project_id, kind, key, title, content, "candidate", conf, json!([{"kind":"scan","repo":repo}]).to_string(), ts, ts],
+                );
+                *created += 1;
+            }
+        };
+        let overview = format!("{name}：{}；工具链 {}；顶层 {}", top_langs.join("、"), if toolchain.is_empty() { "未识别".into() } else { toolchain.join("、") }, entries.iter().take(12).cloned().collect::<Vec<_>>().join("、"));
+        put("scan:overview", "fact", format!("项目概览：{name}"), overview, 0.7, &mut created);
+        if !test_cmd.is_empty() {
+            put("scan:test", "convention", format!("验证命令：{test_cmd}"), format!("该项目用 `{test_cmd}` 做验证/测试{}{}", if build_cmd.is_empty() { String::new() } else { format!("，构建用 `{build_cmd}`") }, if log.trim().is_empty() { String::new() } else { format!("。最近提交：{}", log.lines().next().unwrap_or("")) }), 0.7, &mut created);
+        }
+        if !readme.trim().is_empty() {
+            let excerpt: String = readme.chars().take(400).collect();
+            put("scan:readme", "fact", format!("README 要点：{name}"), excerpt.trim().to_string(), 0.6, &mut created);
+        }
+        Ok(json!({"conventions_md": conv, "created": created, "suggest_test_cmd": test_cmd, "suggest_build_cmd": build_cmd, "languages": top_langs, "entries": entries}))
+    }
+
     /// 任务最近一次运行的变更 diff（从 artifacts 取）
     pub fn task_diff(&self, task_id: &str) -> Value {
         let c = self.db.lock().unwrap();
@@ -3097,10 +3232,11 @@ impl Engine {
     }
 
     pub fn memories(&self, project_id: Option<&str>, status: Option<&str>) -> Value {
+        let _ = status;
         let c = self.db.lock().unwrap();
         let mut out = Vec::new();
-        if let Ok(mut st) = c.prepare("SELECT id,scope,scope_id,kind,key,title,content,status,confidence,pinned,evidence_json,source_run_id,use_count,last_used_at,created_at,updated_at FROM memories WHERE (?1 IS NULL OR scope_id=?1 OR scope='global') AND (?2 IS NULL OR status=?2) ORDER BY CASE status WHEN 'candidate' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, pinned DESC, updated_at DESC LIMIT 300") {
-            if let Ok(rows) = st.query_map(params![project_id, status], |r| Ok(json!({"id": db::row_str(r,0), "scope": db::row_str(r,1), "scope_id": db::row_str(r,2), "kind": db::row_str(r,3), "key": db::row_str(r,4), "title": db::row_str(r,5), "content": db::row_str(r,6), "status": db::row_str(r,7), "confidence": r.get::<_, f64>(8).unwrap_or(0.5), "pinned": r.get::<_, i64>(9).unwrap_or(0) != 0, "evidence": db::row_json(r,10, json!([])), "source_run_id": r.get::<_, Option<String>>(11).ok().flatten(), "use_count": r.get::<_, i64>(12).unwrap_or(0), "last_used_at": r.get::<_, Option<i64>>(13).ok().flatten(), "created_at": r.get::<_, i64>(14).unwrap_or(0), "updated_at": r.get::<_, Option<i64>>(15).ok().flatten()}))) {
+        if let Ok(mut st) = c.prepare("SELECT id,scope,scope_id,kind,key,title,content,status,confidence,pinned,evidence_json,source_run_id,use_count,last_used_at,created_at,updated_at,supersedes_id FROM memories WHERE (?1 IS NULL OR scope_id=?1 OR scope='global') AND (?2 IS NULL OR status=?2) ORDER BY CASE status WHEN 'candidate' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, pinned DESC, updated_at DESC LIMIT 300") {
+            if let Ok(rows) = st.query_map(params![project_id, status], |r| Ok(json!({"id": db::row_str(r,0), "scope": db::row_str(r,1), "scope_id": db::row_str(r,2), "kind": db::row_str(r,3), "key": db::row_str(r,4), "title": db::row_str(r,5), "content": db::row_str(r,6), "status": db::row_str(r,7), "confidence": r.get::<_, f64>(8).unwrap_or(0.5), "pinned": r.get::<_, i64>(9).unwrap_or(0) != 0, "evidence": db::row_json(r,10, json!([])), "source_run_id": r.get::<_, Option<String>>(11).ok().flatten(), "use_count": r.get::<_, i64>(12).unwrap_or(0), "last_used_at": r.get::<_, Option<i64>>(13).ok().flatten(), "created_at": r.get::<_, i64>(14).unwrap_or(0), "updated_at": r.get::<_, Option<i64>>(15).ok().flatten(), "supersedes_id": r.get::<_, Option<String>>(16).ok().flatten(), "decay_score": decay_score(r.get::<_, f64>(8).unwrap_or(0.5), r.get::<_, i64>(12).unwrap_or(0), r.get::<_, Option<i64>>(13).ok().flatten().unwrap_or(r.get::<_, i64>(14).unwrap_or(0))) }))) {
                 for x in rows.flatten() { out.push(x); }
             }
         }
@@ -3280,13 +3416,17 @@ impl Engine {
             title
         };
         let id = new_id("mem");
+        let supersedes = p.get("supersedes_id").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(|x| x.to_string());
         let c = self.db.lock().unwrap();
         c.execute(
-            "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,source_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,source_run_id,supersedes_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![id, p.get("scope").and_then(|v| v.as_str()).unwrap_or("project"), scope_id, kind, key, title, content,
                 p.get("status").and_then(|v| v.as_str()).unwrap_or("candidate"), 0.7,
-                p.get("evidence").cloned().unwrap_or(json!([])).to_string(), p.get("source_run_id").and_then(|v| v.as_str()), now(), now()],
+                p.get("evidence").cloned().unwrap_or(json!([])).to_string(), p.get("source_run_id").and_then(|v| v.as_str()), supersedes, now(), now()],
         ).map_err(|e| format!("写入记忆失败: {e}"))?;
+        if let Some(old) = &supersedes {
+            let _ = c.execute("UPDATE memories SET status='superseded', updated_at=? WHERE id=? AND id<>?", params![now(), old, id]);
+        }
         db::audit(
             &c,
             "human",
@@ -3358,6 +3498,13 @@ impl Engine {
 /// 从模型回复里提取 ```flc-tasks 代码块：返回（去掉代码块后的正文, 任务提案列表）。
 /// 代码块不存在或 JSON 坏了都不报错——正文原样保留，提案为空，避免把用户的对话搞丢。
 /// 归一记忆类型（中文也认）
+/// 记忆有效分：置信度 × 被引用加成 × 时间衰减（120 天半衰期量级）
+fn decay_score(conf: f64, use_count: i64, last_used: i64) -> f64 {
+    let days = ((now() - last_used).max(0) as f64) / 86400.0;
+    let base = conf * (0.6 + 0.4 * (use_count.min(10) as f64) / 10.0) * (-days / 120.0).exp();
+    (base * 1000.0).round() / 1000.0
+}
+
 fn get_setting_raw(c: &Connection, key: &str) -> Option<String> {
     crate::db::get_setting(c, key).map(|x| x.trim().trim_matches('"').to_string())
 }

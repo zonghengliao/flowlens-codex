@@ -67,6 +67,16 @@ fn task_events(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn search_all(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    Ok(state.search_all(payload.get("q").and_then(|v| v.as_str()).unwrap_or("")))
+}
+
+#[tauri::command]
+fn scan_repo(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.scan_repo(&s(&payload, "project_id"))
+}
+
+#[tauri::command]
 fn task_diff(state: State<Engine>, payload: Value) -> Result<Value, String> {
     Ok(state.task_diff(&s(&payload, "task_id")))
 }
@@ -373,6 +383,8 @@ pub fn run() {
             task_detail,
             task_events,
             dispatch_task,
+            search_all,
+            scan_repo,
             task_diff,
             pre_review,
             merge_similar_memories,
