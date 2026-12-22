@@ -598,7 +598,7 @@ function renderOverview() {
     ${overviewAlerts()}
     <div class="ov-main">
       <div class="ov-stack">${runCard}${fpCard}</div>
-      ${actCard}
+      <div class="ov-slot">${actCard}</div>
       ${milestoneCard()}
       ${insightCard}
     </div>
