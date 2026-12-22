@@ -304,9 +304,37 @@ fn main() {
         "diagnose" => eng.diagnose_task(&arg(&args, "--id").unwrap_or_default()),
         "decompose" => eng.decompose_task(&arg(&args, "--id").unwrap_or_default()),
         "run-schedules" => eng.run_due_schedules(),
+        "schedule-list" => Ok(eng.list_schedules(&arg(&args, "--project").unwrap_or_default())),
+        "schedule-upsert" => eng.upsert_schedule(&json!({
+            "id": arg(&args, "--id"),
+            "project_id": arg(&args, "--project").unwrap_or_default(),
+            "kind": arg(&args, "--kind").unwrap_or_else(|| "daily_plan".into()),
+            "time_of_day": arg(&args, "--time").unwrap_or_else(|| "09:00".into()),
+            "name": arg(&args, "--name").unwrap_or_default(),
+            "goal": arg(&args, "--goal").unwrap_or_default(),
+            "enabled": arg(&args, "--enabled").map(|x| x != "0" && x != "false").unwrap_or(true),
+            "night_only": arg(&args, "--night").map(|x| x == "1" || x == "true").unwrap_or(false),
+        })),
+        "schedule-delete" => eng
+            .delete_schedule(&arg(&args, "--id").unwrap_or_default())
+            .map(|_| json!({"ok": true})),
+        "apply-split" => {
+            let raw = arg(&args, "--tasks").unwrap_or_else(|| "[]".into());
+            let tasks: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+            eng.apply_split(&arg(&args, "--id").unwrap_or_default(), &tasks)
+        }
         "report" => eng.report(&arg(&args, "--project").unwrap_or_default(), arg(&args, "--days").and_then(|x| x.parse().ok()).unwrap_or(1)),
         "health" => eng.project_health(&arg(&args, "--project").unwrap_or_default()),
         "verify-backup" => eng.verify_backup(),
+        "ack" => eng
+            .ack_alert(&arg(&args, "--key").unwrap_or_default())
+            .map(|_| json!({"ok": true})),
+        "export-report" => eng.export_report(
+            &arg(&args, "--project").unwrap_or_default(),
+            arg(&args, "--days").and_then(|x| x.parse().ok()).unwrap_or(1),
+        ),
+        "restore-status" => Ok(eng.restore_status()),
+        "schedule-restore" => eng.schedule_restore(&arg(&args, "--name").unwrap_or_default()),
         "task-diff" => Ok(eng.task_diff(&arg(&args, "--id").unwrap_or_default())),
         "pre-review" => eng.pre_review(&arg(&args, "--id").unwrap_or_default()),
         "merge-memories" => Ok(eng.merge_similar_candidates(&arg(&args, "--project").unwrap_or_default())),

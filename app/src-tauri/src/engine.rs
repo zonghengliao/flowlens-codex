@@ -11,6 +11,35 @@ use std::time::{Duration, Instant};
 
 pub const WIP_LIMIT: usize = 1;
 
+/// C4：启动时应用待执行的恢复（restore.pending）：把当前库改名留底、删 WAL、拷入备份文件。
+/// 返回 {"ok":bool,"file":..,"expected":{表:行数}} 或错误说明；没有标记返回 None。
+fn apply_pending_restore() -> Option<Value> {
+    let dir = db::data_dir();
+    let marker = dir.join("restore.pending");
+    let raw = std::fs::read_to_string(&marker).ok()?;
+    let _ = std::fs::remove_file(&marker);
+    let meta: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    let name = meta["file"].as_str().unwrap_or("").to_string();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || !name.ends_with(".db") {
+        return Some(json!({"ok": false, "error": "恢复标记不合法"}));
+    }
+    let src = dir.join("backups").join(&name);
+    if !src.is_file() {
+        return Some(json!({"ok": false, "file": name, "error": "备份文件不存在"}));
+    }
+    let dbp = dir.join("flowlens-codex.db");
+    if dbp.exists() {
+        let old = dir.join(format!("flowlens-codex.db.broken-{}", now()));
+        let _ = std::fs::rename(&dbp, &old);
+    }
+    for suf in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", dbp.to_string_lossy(), suf));
+    }
+    if let Err(e) = std::fs::copy(&src, &dbp) {
+        return Some(json!({"ok": false, "file": name, "error": format!("拷贝备份失败: {e}")}));
+    }
+    Some(json!({"ok": true, "file": name, "expected": meta["tables"].clone()}))
+}
 #[derive(Clone)]
 pub struct Engine {
     pub db: Arc<Mutex<Connection>>,
@@ -349,7 +378,35 @@ fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
 
 impl Engine {
     pub fn new(app: Option<tauri::AppHandle>) -> Result<Self, String> {
+        let pending = apply_pending_restore();
         let conn = db::open()?;
+        if let Some(mut res) = pending {
+            if res["ok"].as_bool() == Some(true) {
+                let mut bad: Vec<String> = Vec::new();
+                if let Some(map) = res["expected"].as_object() {
+                    for (t, exp) in map {
+                        let got: i64 = conn
+                            .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                            .unwrap_or(-1);
+                        if got != exp.as_i64().unwrap_or(-2) {
+                            bad.push(format!("{t}: 期望 {} 实际 {got}", exp));
+                        }
+                    }
+                }
+                res["mismatched"] = json!(bad);
+                res["ok"] = json!(bad.is_empty());
+            }
+            res["at"] = json!(now());
+            let s = res.to_string();
+            db::set_setting(&conn, "last_restore", &s);
+            db::audit(
+                &conn,
+                "system",
+                "restore_backup",
+                res["file"].as_str().unwrap_or(""),
+                res.clone(),
+            );
+        }
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -3036,8 +3093,8 @@ impl Engine {
     pub fn list_schedules(&self, project_id: &str) -> Value {
         let c = self.db.lock().unwrap();
         let mut out = Vec::new();
-        if let Ok(mut st) = c.prepare("SELECT id,project_id,name,kind,time_of_day,COALESCE(goal,''),enabled,last_run_at,created_at FROM schedules WHERE project_id=? ORDER BY created_at DESC") {
-            if let Ok(it) = st.query_map(params![project_id], |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "name": db::row_str(r,2), "kind": db::row_str(r,3), "time_of_day": db::row_str(r,4), "goal": db::row_str(r,5), "enabled": r.get::<_, i64>(6).unwrap_or(1) != 0, "last_run_at": r.get::<_, Option<i64>>(7).unwrap_or(None), "created_at": r.get::<_, i64>(8).unwrap_or(0)}))) {
+        if let Ok(mut st) = c.prepare("SELECT id,project_id,name,kind,time_of_day,COALESCE(goal,''),enabled,last_run_at,created_at,night_only FROM schedules WHERE project_id=? ORDER BY created_at DESC") {
+            if let Ok(it) = st.query_map(params![project_id], |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "name": db::row_str(r,2), "kind": db::row_str(r,3), "time_of_day": db::row_str(r,4), "goal": db::row_str(r,5), "enabled": r.get::<_, i64>(6).unwrap_or(1) != 0, "last_run_at": r.get::<_, Option<i64>>(7).unwrap_or(None), "created_at": r.get::<_, i64>(8).unwrap_or(0), "night_only": r.get::<_, i64>(9).unwrap_or(0) != 0}))) {
                 for x in it.flatten() { out.push(x); }
             }
         }
@@ -3075,6 +3132,14 @@ impl Engine {
             return Err("时间格式应为 HH:MM".into());
         }
         let goal = p.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+        let night_only = p
+            .get("night_only")
+            .map(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_i64().map(|i| i != 0))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
         let enabled = p
             .get("enabled")
             .map(|v| {
@@ -3090,9 +3155,9 @@ impl Engine {
             .map(|x| !x.is_empty())
             .unwrap_or(false)
         {
-            c.execute("UPDATE schedules SET name=?,kind=?,time_of_day=?,goal=?,enabled=?,updated_at=? WHERE id=?", params![name, kind, tod, goal, enabled as i64, ts, id]).map_err(|e| e.to_string())?;
+            c.execute("UPDATE schedules SET name=?,kind=?,time_of_day=?,goal=?,enabled=?,night_only=?,updated_at=? WHERE id=?", params![name, kind, tod, goal, enabled as i64, night_only as i64, ts, id]).map_err(|e| e.to_string())?;
         } else {
-            c.execute("INSERT INTO schedules(id,project_id,name,kind,time_of_day,goal,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)", params![id, project_id, name, kind, tod, goal, enabled as i64, ts, ts]).map_err(|e| e.to_string())?;
+            c.execute("INSERT INTO schedules(id,project_id,name,kind,time_of_day,goal,enabled,night_only,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", params![id, project_id, name, kind, tod, goal, enabled as i64, night_only as i64, ts, ts]).map_err(|e| e.to_string())?;
         }
         Ok(json!({"id": id}))
     }
@@ -3118,7 +3183,7 @@ impl Engine {
                 let _ = c.execute("UPDATE approvals SET status='expired', decided_by='system', decided_at=?, note=? WHERE status='pending' AND created_at < ?", params![now(), format!("审批超时（超过 {mins} 分钟）自动拒绝"), cutoff]);
             }
             let mut out = Vec::new();
-            if let Ok(mut st) = c.prepare("SELECT id,project_id,kind,COALESCE(goal,''),COALESCE(name,'') FROM schedules WHERE enabled=1 AND strftime('%H:%M','now','localtime') >= time_of_day AND (last_run_at IS NULL OR last_run_at < CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER))") {
+            if let Ok(mut st) = c.prepare("SELECT id,project_id,kind,COALESCE(goal,''),COALESCE(name,'') FROM schedules WHERE enabled=1 AND (night_only=0 OR CAST(strftime('%H','now','localtime') AS INTEGER) < 7 OR CAST(strftime('%H','now','localtime') AS INTEGER) >= 22) AND strftime('%H:%M','now','localtime') >= time_of_day AND (last_run_at IS NULL OR last_run_at < CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER))") {
                 if let Ok(it) = st.query_map([], |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2), db::row_str(r,3), db::row_str(r,4)))) {
                     for x in it.flatten() { out.push(x); }
                 }
@@ -3159,6 +3224,13 @@ impl Engine {
                         "schedule_run",
                         "system",
                         json!({"schedule_id": sid, "kind": kind, "result": v}),
+                    );
+                    db::audit(
+                        &c,
+                        "system",
+                        "schedule_run",
+                        &sid,
+                        json!({"kind": kind, "project_id": pid}),
                     );
                     ran.push(json!({"schedule_id": sid, "kind": kind}));
                 }
@@ -3495,9 +3567,6 @@ impl Engine {
                 }
             }
         }
-        if let Ok(mut st) = c.prepare("SELECT r.run_id, r.task_id, t.title, r.started_at, COALESCE((SELECT MAX(created_at) FROM task_events e WHERE e.run_id=r.run_id), r.started_at) FROM (SELECT 'x' AS run_id, id AS task_id, started_at FROM task_runs WHERE status='running' AND task_id IN (SELECT id FROM tasks WHERE project_id=? AND status='running')) r JOIN tasks t ON t.id=r.task_id") {
-            let _ = st;
-        }
         if let Ok(mut st) = c.prepare("SELECT r.id, r.task_id, t.title, COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.run_id=r.id), r.started_at) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE r.status='running' AND t.deleted_at IS NULL AND (t.project_id=? OR ?='')") {
             if let Ok(it) = st.query_map(params![project_id, project_id], |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2), r.get::<_, i64>(3).unwrap_or(0)))) {
                 for (rid, tid, title, last) in it.flatten() {
@@ -3514,7 +3583,131 @@ impl Engine {
                 }
             }
         }
+        let mut acks: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(mut st) = c.prepare("SELECT key FROM alert_acks WHERE acked_at > ?") {
+            if let Ok(it) = st.query_map(params![ts - 6 * 3600], |r| r.get::<_, String>(0)) {
+                for k in it.flatten() {
+                    acks.insert(k);
+                }
+            }
+        }
+        for a in out.iter_mut() {
+            let k = format!(
+                "{}:{}",
+                a["type"].as_str().unwrap_or(""),
+                a["id"].as_str().unwrap_or("")
+            );
+            a["key"] = json!(k);
+        }
+        out.retain(|a| !acks.contains(a["key"].as_str().unwrap_or("")));
         json!({"alerts": out, "thresholds": {"blocked_minutes": blocked_min, "stuck_minutes": stuck_min, "approval_minutes": appr_min}})
+    }
+
+    /// C4：确认抑制告警（同一告警 6 小时内不再提醒）
+    pub fn ack_alert(&self, key: &str) -> Result<(), String> {
+        if key.trim().is_empty() {
+            return Err("缺少告警标识".into());
+        }
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO alert_acks(key,acked_at) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET acked_at=excluded.acked_at",
+            params![key, now()],
+        )
+        .map_err(|e| e.to_string())?;
+        db::audit(&c, "human", "ack_alert", key, json!({}));
+        Ok(())
+    }
+
+    /// C3：报告导出为 Markdown 文件（写到 <data>/exports/）
+    pub fn export_report(&self, project_id: &str, days: i64) -> Result<Value, String> {
+        let r = self.report(project_id, days)?;
+        let text = r["text"].as_str().unwrap_or("").to_string();
+        let dir = db::data_dir().join("exports");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("建导出目录失败: {e}"))?;
+        let path = dir.join(format!(
+            "report-{}-{}-{}.md",
+            if project_id.is_empty() {
+                "all"
+            } else {
+                project_id
+            },
+            if days <= 0 { 1 } else { days },
+            now()
+        ));
+        std::fs::write(&path, text.as_bytes()).map_err(|e| format!("写导出文件失败: {e}"))?;
+        Ok(json!({"path": path.to_string_lossy(), "size": text.len()}))
+    }
+
+    /// C4：上次从备份恢复的结果（含行数一致性校验）
+    pub fn restore_status(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let raw = get_setting_raw(&c, "last_restore").unwrap_or_default();
+        serde_json::from_str(&raw).unwrap_or(Value::Null)
+    }
+
+    /// C4：安排从备份恢复——校验备份、给当前库拍安全快照、算各表行数并写 restore.pending；
+    /// 下次启动换库并比对行数（换库前不会覆盖当前库）。
+    pub fn schedule_restore(&self, name: &str) -> Result<Value, String> {
+        let name = name.trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') || !name.ends_with(".db") {
+            return Err("备份文件名不合法".into());
+        }
+        let dir = db::data_dir().join("backups");
+        let src = dir.join(name);
+        if !src.is_file() {
+            return Err(format!("找不到备份文件 {name}"));
+        }
+        let meta = {
+            let bc = rusqlite::Connection::open_with_flags(
+                &src,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| format!("打开备份失败: {e}"))?;
+            let q: String = bc
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .unwrap_or_default();
+            if q != "ok" {
+                return Err("备份文件完整性校验失败，不能恢复".into());
+            }
+            let mut tables = serde_json::Map::new();
+            for t in [
+                "projects",
+                "tasks",
+                "task_runs",
+                "memories",
+                "approvals",
+                "alert_acks",
+                "schedules",
+            ] {
+                let n: i64 = bc
+                    .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                    .unwrap_or(-1);
+                tables.insert(t.to_string(), json!(n));
+            }
+            json!({"file": name, "tables": tables})
+        };
+        let safety = dir.join(format!("pre-restore-{}.db", now()));
+        {
+            let c = self.db.lock().unwrap();
+            c.execute("VACUUM INTO ?1", params![safety.to_string_lossy()])
+                .map_err(|e| format!("恢复前安全快照失败: {e}"))?;
+        }
+        let marker = db::data_dir().join("restore.pending");
+        std::fs::write(&marker, meta.to_string().as_bytes())
+            .map_err(|e| format!("写恢复标记失败: {e}"))?;
+        {
+            let c = self.db.lock().unwrap();
+            db::audit(
+                &c,
+                "human",
+                "schedule_restore",
+                name,
+                json!({"pending": true}),
+            );
+        }
+        Ok(
+            json!({"pending": true, "file": name, "safety_backup": safety.file_name().and_then(|x| x.to_str()).unwrap_or("").to_string(), "tables": meta["tables"]}),
+        )
     }
 
     /// C4：阻塞/失败任务 AI 诊断（只读沙箱），返回原因、下一步与可转修复子任务的提案

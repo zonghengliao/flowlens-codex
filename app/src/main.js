@@ -121,6 +121,7 @@ async function refreshPageData() {
   if (S.page === 'activity') S.activity = await inv('recent_activity', { limit: 100 });
   if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 100 });
   if (S.page === 'settings' && S.projectId) { try { S.schedules = await inv('list_schedules', { project_id: S.projectId }); } catch { S.schedules = S.schedules || []; } }
+  if (S.page === 'settings') { try { S.lastRestore = await inv('restore_status'); } catch { S.lastRestore = null; } }
   if (S.projectId) {
     try { S.alertsData = await inv('alerts', { project_id: S.projectId }); } catch { S.alertsData = S.alertsData || { alerts: [] }; }
     if (S.page === 'overview') { try { S.fingerprints = await inv('failure_fingerprints', { project_id: S.projectId }); } catch { S.fingerprints = S.fingerprints || { clusters: [] }; } }
@@ -444,7 +445,7 @@ function overviewAlerts() {
   if (!list.length) return '';
   const label = { stuck: '疑似卡死', blocked_timeout: '阻塞超时', approval_timeout: '审批超时' };
   return `<div class="glass" style="margin-bottom:16px;border-color:rgba(224,106,106,.45)"><div class="card-head"><div class="card-title"><span class="dot" style="background:#e06a6a"></span>需要处理 <span class="chip red">${list.length}</span></div></div>
-    ${list.map((a) => `<div class="alert red" style="margin-bottom:6px;display:flex;align-items:center;gap:8px"><span>${label[a.type] || a.type}：${esc(a.title || a.task_id)}（${a.minutes} 分钟）</span><span class="grow"></span><button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">查看</button></div>`).join('')}</div>`;
+    ${list.map((a) => `<div class="alert red" style="margin-bottom:6px;display:flex;align-items:center;gap:8px"><span>${label[a.type] || a.type}：${esc(a.title || a.task_id)}（${a.minutes} 分钟）</span><span class="grow"></span><button class="btn ghost sm" data-act="ack-alert" data-key="${esc(a.key || '')}">忽略</button><button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">查看</button></div>`).join('')}</div>`;
 }
 
 function fingerprintCard() {
@@ -987,7 +988,7 @@ function drawerOverview(d) {
   const latest = d.handoffs[0];
   return `
     ${t.blocker_reason ? `<div class="alert red">${IC.alert} 阻塞原因：${esc(t.blocker_reason)}</div>` : ''}
-    ${((d.dependencies || []).length || (d.dependents || []).length) ? `<div class="sect"><h4>依赖关系</h4>${(d.dependencies || []).length ? `<div class="dep-row"><span class="dep-label">前置</span>${d.dependencies.map((x) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(x.id)}">${esc(x.title)} · ${esc(TASK_STATUS[x.status] || x.status)}</button>`).join('')}</div>` : ''}${(d.dependents || []).length ? `<div class="dep-row"><span class="dep-label">后续</span>${d.dependents.map((x) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(x.id)}">${esc(x.title)} · ${esc(TASK_STATUS[x.status] || x.status)}</button>`).join('')}</div>` : ''}</div>` : ''}
+    ${((d.dependencies || []).length || (d.dependents || []).length) ? `<div class="sect"><h4>依赖关系</h4>${(d.dependencies || []).length ? `<div class="dep-row"><span class="dep-label">前置</span>${d.dependencies.map((x) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(x.id)}">${esc(x.title)} · ${esc((STATUS[x.status] && STATUS[x.status].label) || x.status)}</button>`).join('')}</div>` : ''}${(d.dependents || []).length ? `<div class="dep-row"><span class="dep-label">后续</span>${d.dependents.map((x) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(x.id)}">${esc(x.title)} · ${esc((STATUS[x.status] && STATUS[x.status].label) || x.status)}</button>`).join('')}</div>` : ''}</div>` : ''}
     <div class="sect"><h4>任务简报</h4><div class="box prose">${esc(t.spec_md || '（未填写简报）')}</div></div>
     <div class="sect"><h4>验收标准</h4>
       ${acceptance.length ? acceptance.map((a) => `<div class="check"><span class="bx ${t.status === 'done' ? 'on' : ''}">${t.status === 'done' ? '✓' : ''}</span><span>${esc(a)}</span></div>`).join('') : '<div class="page-sub">未列验收标准</div>'}
@@ -1143,7 +1144,7 @@ function openTaskModal(parentId = '', opts = {}) {
       ${edit ? '' : `<div class="field"><label>父任务 <span class="hint">可选</span></label><select class="inp" name="parent_id">${parentOpts}</select></div>`}
       <div class="field"><label>角色</label><select class="inp" name="role_id">${roleOpts}</select></div>
     </div>
-    <div class="field"><label>前置任务 <span class="hint">可选，可多选；前置全部完成后本任务自动从待办转就绪</span></label><select class="inp" name="depends_on" multiple size="4">${(S.tasks || []).filter((t) => t.id !== src.id && t.project_id === S.projectId).map((t) => `<option value="${esc(t.id)}" ${(deps0 || []).includes(t.id) ? 'selected' : ''}>${esc(t.title)}（${esc(TASK_STATUS[t.status] || t.status)}）</option>`).join('')}</select></div>
+    <div class="field"><label>前置任务 <span class="hint">可选，可多选；前置全部完成后本任务自动从待办转就绪</span></label><select class="inp" name="depends_on" multiple size="4">${(S.tasks || []).filter((t) => t.id !== src.id && t.project_id === S.projectId).map((t) => `<option value="${esc(t.id)}" ${(deps0 || []).includes(t.id) ? 'selected' : ''}>${esc(t.title)}（${esc((STATUS[t.status] && STATUS[t.status].label) || t.status)}）</option>`).join('')}</select></div>
     <div class="field"><label>任务简报</label><textarea class="inp" name="spec_md" rows="4" placeholder="背景、要改什么、约束…">${esc(src.spec_md || '')}</textarea></div>
     <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3" placeholder="构建通过&#10;单测全绿&#10;页面可打开">${esc(acc)}</textarea></div>
     <div class="form-row">
@@ -1459,8 +1460,10 @@ async function act(name, el, ev) {
         const name = ((document.getElementById('schName') || {}).value || '').trim();
         const goal = ((document.getElementById('schGoal') || {}).value || '').trim();
         if (!S.projectId) { toast('请先选择项目', 'err'); break; }
-        await inv('upsert_schedule', { project_id: S.projectId, kind, time_of_day, name, goal, enabled: true });
+        const night_only = !!((document.getElementById('schNight') || {}).checked);
+        await inv('upsert_schedule', { project_id: S.projectId, kind, time_of_day, name, goal, enabled: true, night_only });
         S.schedules = await inv('list_schedules', { project_id: S.projectId });
+        S.settingsDirty = true;
         renderMain(); toast('已添加定时项', 'ok');
       } catch (e) { toast(String(e.message || e), 'err'); }
       break;
@@ -1469,6 +1472,7 @@ async function act(name, el, ev) {
       try {
         await inv('delete_schedule', { id: id });
         S.schedules = await inv('list_schedules', { project_id: S.projectId });
+        S.settingsDirty = true;
         renderMain(); toast('已删除', 'ok');
       } catch (e) { toast(String(e.message || e), 'err'); }
       break;
@@ -1490,7 +1494,33 @@ async function act(name, el, ev) {
         const st = r.stats || {};
         openModal(`<div class="modal" style="width:min(680px,92vw)"><h3>${days > 1 ? '周报' : '日报'} <span class="chip ${st.regress ? 'red' : ''}">${st.regress ? '成功率回归' : '正常'}</span></h3>
           <div class="box prose" style="white-space:pre-wrap;max-height:56vh;overflow:auto;font-size:13px">${esc(r.text || '')}</div>
-          <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div></div>`);
+          <div class="mfoot"><button type="button" class="btn ghost" data-act="export-report" data-days="${days}">导出 Markdown</button><span class="grow"></span><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div></div>`);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'export-report': {
+      try {
+        const r = await inv('export_report', { project_id: S.projectId, days: Number(el.dataset.days || 1) });
+        toast(`已导出：${r.path}`, 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'ack-alert': {
+      try {
+        await inv('ack_alert', { key: el.dataset.key || '' });
+        S.alertsData = await inv('alerts', { project_id: S.projectId });
+        renderMain(); toast('已忽略 6 小时', 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'restore-backup': {
+      const nm = el.dataset.name || '';
+      if (!nm) break;
+      if (!window.confirm(`确认从备份 ${nm} 恢复？\n当前数据会被替换（会先自动留一份安全快照），应用随后自动重启。`)) break;
+      try {
+        await inv('schedule_restore', { name: nm });
+        toast('已安排恢复，正在重启应用…', 'ok');
+        setTimeout(() => { inv('restart_app').catch(() => {}); }, 800);
       } catch (e) { toast(String(e.message || e), 'err'); }
       break;
     }
@@ -1508,7 +1538,7 @@ async function act(name, el, ev) {
         const r = await inv('verify_backup');
         const files = r.files || [];
         openModal(`<div class="modal" style="width:min(620px,92vw)"><h3>备份一致性校验 <span class="chip ${r.bad ? 'red' : ''}">${r.bad ? r.bad + ' 份异常' : '全部通过'}</span></h3>
-          <div class="bk-list" style="max-height:50vh;overflow:auto">${files.length ? files.map((f) => `<div class="bk-row"><span class="mono">${esc(f.name)}</span><span>${fmtBytes(f.size)}</span><span class="chip ${f.ok ? '' : 'red'}">${f.ok ? '完整' : '损坏'}</span><span class="hint">${esc(relTimeStable(f.mtime))}</span></div>`).join('') : '<div class="hint">没有备份文件。</div>'}</div>
+          <div class="bk-list" style="max-height:50vh;overflow:auto">${files.length ? files.map((f) => `<div class="bk-row"><span class="mono">${esc(f.name)}</span><span>${fmtBytes(f.size)}</span><span class="chip ${f.ok ? '' : 'red'}">${f.ok ? '完整' : '损坏'}</span><span class="hint">${esc(relTimeStable(f.mtime))}</span>${f.ok ? `<button type="button" class="btn ghost sm" data-act="restore-backup" data-name="${esc(f.name)}">恢复</button>` : ''}</div>`).join('') : '<div class="hint">没有备份文件。</div>'}</div>
           <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div></div>`);
       } catch (e) { toast(String(e.message || e), 'err'); }
       break;
@@ -1953,6 +1983,7 @@ function renderSettings() {
         </div>
         <div class="set-desc" style="margin-top:12px">备份策略：点按钮立即备份；此外应用启动时若距上次备份超过 20 小时会自动备一份。快照写到数据目录 <code>backups/</code>，只保留最近 10 份。</div>
         ${(st.backups || []).length ? `<div class="bk-list">${(st.backups || []).slice(0, 5).map((b) => `<div class="bk-row"><span class="mono">${esc(b.name)}</span><span>${fmtBytes(b.size)}</span><span>${esc(relTimeStable(b.mtime))}</span></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有备份文件。</div>'}
+        ${S.lastRestore && S.lastRestore.file ? `<div class="hint" style="margin-top:8px">上次恢复：<code>${esc(S.lastRestore.file)}</code> · ${S.lastRestore.ok ? '行数一致' : '校验未通过：' + esc((S.lastRestore.mismatched || []).join('；') || S.lastRestore.error || '')} · ${esc(relTimeStable(S.lastRestore.at || 0))}</div>` : ''}
         <div class="set-foot">
           <button type="button" class="btn sm" data-act="open-path" data-kind="config">${IC.folder} 配置目录</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="worktrees">${IC.folder} worktrees</button>
@@ -2000,12 +2031,13 @@ function renderSettings() {
       <div class="set-card" id="scheduleCard">
         <h3>定时计划</h3>
         <div class="set-desc">到点自动执行，每个定时项每天只跑一次；应用开着时每分钟检查一次。${S.projectId ? '' : '先选一个项目。'}</div>
-        ${(S.schedules || []).length ? `<div class="bk-list">${S.schedules.map((x) => `<div class="bk-row"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="sch-ck" data-id="${esc(x.id)}" ${x.enabled ? 'checked' : ''}/><span>${esc(x.name || ({ daily_plan: '每日推进任务', daily_report: '生成日报', project_health: '项目体检' }[x.kind] || x.kind))}</span></label><span class="mono">${esc(x.time_of_day || '09:00')}</span><span class="hint">${x.last_run_at ? esc(relTimeStable(x.last_run_at)) : '未运行'}</span><button type="button" class="btn ghost sm" data-act="del-schedule" data-id="${esc(x.id)}">删除</button></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有定时项。</div>'}
+        ${(S.schedules || []).length ? `<div class="bk-list">${S.schedules.map((x) => `<div class="bk-row"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="sch-ck" data-id="${esc(x.id)}" ${x.enabled ? 'checked' : ''}/><span>${esc(x.name || ({ daily_plan: '每日推进任务', daily_report: '生成日报', project_health: '项目体检' }[x.kind] || x.kind))}</span></label><span class="mono">${esc(x.time_of_day || '09:00')}</span>${x.night_only ? '<span class="chip">夜间</span>' : ''}<span class="hint">${x.last_run_at ? esc(relTimeStable(x.last_run_at)) : '未运行'}</span><button type="button" class="btn ghost sm" data-act="del-schedule" data-id="${esc(x.id)}">删除</button></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有定时项。</div>'}
         <div class="set-grid" style="margin-top:12px">
           <div class="field"><label>类型</label><select class="inp" id="schKind"><option value="daily_plan">每日推进任务</option><option value="daily_report">生成日报</option><option value="project_health">项目体检</option></select></div>
           <div class="field"><label>执行时间 <span class="hint">HH:MM（本地时间）</span></label><input class="inp mono" id="schTime" value="09:00" /></div>
           <div class="field"><label>名称 <span class="hint">可留空</span></label><input class="inp" id="schName" placeholder="例如：每日推进" /></div>
           <div class="field"><label>目标 / 说明 <span class="hint">daily_plan 时作为子任务简报</span></label><input class="inp" id="schGoal" placeholder="可选" /></div>
+          <div class="field"><label>时段</label><label style="display:flex;gap:6px;align-items:center;font-size:13px;height:34px"><input type="checkbox" id="schNight"/> 仅夜间（22:00–07:00）</label></div>
         </div>
         <div class="set-foot">
           <button type="button" class="btn sm" data-act="run-schedules">${IC.pulse} 立即检查到点项</button>
@@ -2052,9 +2084,9 @@ function bind() {
       const sid = e.target.dataset.id;
       const cur = (S.schedules || []).find((x) => x.id === sid) || {};
       try {
-        await inv('upsert_schedule', { id: sid, project_id: S.projectId, name: cur.name || '', kind: cur.kind, time_of_day: cur.time_of_day || '09:00', goal: cur.goal || '', enabled: e.target.checked });
+        await inv('upsert_schedule', { id: sid, project_id: S.projectId, name: cur.name || '', kind: cur.kind, time_of_day: cur.time_of_day || '09:00', goal: cur.goal || '', enabled: e.target.checked, night_only: !!cur.night_only });
         S.schedules = await inv('list_schedules', { project_id: S.projectId });
-        renderMain();
+        S.settingsDirty = true; renderMain();
       } catch (err) { toast(String(err.message || err), 'err'); }
     } else if (e.target.id === 'autoToggle') {
       try { await inv('set_auto_dispatch', { on: e.target.checked }); toast(e.target.checked ? '自动派发已开' : '自动派发已关', 'ok'); await tick(); } catch (err) { toast(String(err), 'err'); }

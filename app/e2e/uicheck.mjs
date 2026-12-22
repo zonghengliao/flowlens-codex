@@ -74,6 +74,28 @@ const opt = (flagName, v) => (v === '' || v == null || v === false ? [] : [flagN
 function invokeMap(cmd, p = {}) {
   switch (cmd) {
     case 'app_bootstrap': return cli(['bootstrap']);
+    case 'run_due_schedules': return cli(['run-schedules']);
+    case 'list_schedules': return cli(['schedule-list', ...opt('--project', p.project_id)]);
+    case 'upsert_schedule': return cli(['schedule-upsert', ...opt('--id', p.id), ...opt('--project', p.project_id), ...opt('--kind', p.kind), ...opt('--time', p.time_of_day), ...opt('--name', p.name), ...opt('--goal', p.goal), '--enabled', p.enabled === false ? '0' : '1', '--night', p.night_only ? '1' : '0']);
+    case 'delete_schedule': return cli(['schedule-delete', '--id', s(p.id)]);
+    case 'restore_status': return cli(['restore-status']);
+    case 'ack_alert': return cli(['ack', '--key', s(p.key)]);
+    case 'alerts': return cli(['alerts', ...opt('--project', p.project_id)]);
+    case 'failure_fingerprints': return cli(['fingerprints', ...opt('--project', p.project_id)]);
+    case 'report': return cli(['report', ...opt('--project', p.project_id), ...opt('--days', p.days || 1)]);
+    case 'export_report': return cli(['export-report', ...opt('--project', p.project_id), ...opt('--days', p.days || 1)]);
+    case 'project_health': return cli(['health', ...opt('--project', p.project_id)]);
+    case 'verify_backup': return cli(['verify-backup']);
+    case 'decompose_task': return cli(['decompose', '--id', s(p.task_id)]);
+    case 'apply_split': return cli(['apply-split', '--id', s(p.task_id), '--tasks', JSON.stringify(p.tasks || [])]);
+    case 'schedule_restore': return cli(['schedule-restore', '--name', s(p.name)]);
+    case 'restart_app': return { ok: true };
+    case 'diagnose_task': return cli(['diagnose', '--id', s(p.task_id)]);
+    case 'task_diff': return cli(['task-diff', '--id', s(p.task_id)]);
+    case 'pre_review': return cli(['pre-review', '--id', s(p.task_id)]);
+    case 'search_all': return cli(['search', '--q', s(p.q)]);
+    case 'scan_repo': return cli(['scan-repo', ...opt('--project', p.project_id)]);
+    case 'merge_similar_candidates': return cli(['merge-memories', ...opt('--project', p.project_id)]);
     case 'list_projects': return cli(['project-list']);
     case 'create_project': return cli(['project-add', ...opt('--name', p.name), ...opt('--repo', p.repo_path), ...opt('--desc', p.description), ...opt('--build', p.build_cmd), ...opt('--test', p.test_cmd), ...opt('--conv', p.conventions_md), ...opt('--branch', p.default_branch)]);
     case 'update_project': return cli(['project-update', '--id', s(p.id), ...opt('--name', p.name), ...opt('--repo', p.repo_path), ...opt('--desc', p.description), ...opt('--build', p.build_cmd), ...opt('--test', p.test_cmd), ...opt('--conv', p.conventions_md), ...opt('--branch', p.default_branch)]);
@@ -700,6 +722,58 @@ try {
     report.push('设置页字段缺失');
   } else {
     report.push('设置 ✓');
+  }
+  // 9b) 定时计划（加一条夜间定时项 → 落库 → 删除）
+  try {
+    await page.locator('#schName').fill('uicheck 每日推进');
+    await page.locator('#schTime').fill('00:00');
+    await page.locator('#schNight').check();
+    await page.locator('[data-act="add-schedule"]').click();
+    await page.waitForTimeout(800);
+    const schs = cli(['schedule-list', '--project', SEEDED_PROJECT]);
+    const hit = schs.find((x) => x.name === 'uicheck 每日推进');
+    if (!hit || !hit.night_only || hit.time_of_day !== '00:00') {
+      failed = true;
+      report.push('定时计划未保存');
+    } else {
+      report.push('定时计划 ✓');
+    }
+    await shot('10b-schedules');
+    await page.locator('.sch-row [data-act="del-schedule"], [data-act="del-schedule"]').first().click();
+    await page.waitForTimeout(700);
+    if (cli(['schedule-list', '--project', SEEDED_PROJECT]).some((x) => x.name === 'uicheck 每日推进')) {
+      failed = true;
+      report.push('定时计划未删除');
+    } else {
+      report.push('删除定时项 ✓');
+    }
+  } catch (e) {
+    failed = true;
+    report.push('定时计划界面异常：' + (e.message || e));
+  }
+  // 9c) 日报 / 体检 / 备份校验弹窗
+  try {
+    await page.locator('[data-act="gen-report"][data-days="1"]').first().click();
+    await page.waitForSelector('[data-act="export-report"]', { timeout: 6000 });
+    await shot('10c-report');
+    report.push('日报弹窗 ✓');
+    await page.locator('[data-act="close-modal"]').first().click();
+    await page.waitForTimeout(300);
+    await page.locator('[data-act="project-health"]').first().click();
+    await page.waitForSelector('.modal h3:has-text("项目体检")', { timeout: 6000 });
+    await shot('10d-health');
+    report.push('项目体检弹窗 ✓');
+    await page.locator('[data-act="close-modal"]').first().click();
+    await page.waitForTimeout(300);
+    await page.locator('[data-act="verify-backup"]').first().click();
+    await page.waitForSelector('.modal h3:has-text("备份一致性校验")', { timeout: 6000 });
+    await shot('10e-verify-backup');
+    report.push('备份校验弹窗 ✓');
+    await page.locator('[data-act="close-modal"]').first().click();
+    await page.waitForTimeout(300);
+  } catch (e) {
+    failed = true;
+    report.push('报告/体检/备份界面异常：' + (e.message || e));
   }
 
   // 9b) 任务模板：看板 → 模板 → 新建 → 用此新建 → 抽屉存为模板 → 删除

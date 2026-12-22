@@ -146,6 +146,34 @@ fn verify_backup(state: State<Engine>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn ack_alert(state: State<Engine>, payload: Value) -> Result<(), String> {
+    state.ack_alert(&s(&payload, "key"))
+}
+
+#[tauri::command]
+fn export_report(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.export_report(
+        &s(&payload, "project_id"),
+        payload.get("days").and_then(|v| v.as_i64()).unwrap_or(1),
+    )
+}
+
+#[tauri::command]
+fn restore_status(state: State<Engine>) -> Value {
+    state.restore_status()
+}
+
+#[tauri::command]
+fn schedule_restore(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.schedule_restore(&s(&payload, "name"))
+}
+
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle) {
+    app.restart()
+}
+
+#[tauri::command]
 fn task_diff(state: State<Engine>, payload: Value) -> Result<Value, String> {
     Ok(state.task_diff(&s(&payload, "task_id")))
 }
@@ -464,6 +492,11 @@ pub fn run() {
             report,
             project_health,
             verify_backup,
+            ack_alert,
+            export_report,
+            restore_status,
+            schedule_restore,
+            restart_app,
             alerts,
             diagnose_task,
             task_diff,
@@ -731,6 +764,101 @@ mod tests {
         // 告警与指纹接口可调用
         assert!(eng.alerts("p1")["alerts"].is_array());
         assert!(eng.failure_fingerprints("p1")["clusters"].is_array());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ack_suppresses_alert_and_restore_rechecks_rows() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO projects(id,name,repo_path,default_branch,created_at,updated_at) VALUES('p1','proj',?,'main',1,1)",
+                rusqlite::params![repo],
+            )
+            .unwrap();
+        }
+        let t = eng
+            .create_task(&json!({"project_id":"p1","title":"阻塞超时任务","status":"todo"}))
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        // 置为阻塞且更新时间放到 2 小时前，触发阻塞超时告警
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "UPDATE tasks SET status='blocked', blocker_reason='卡住了', updated_at=? WHERE id=?",
+                rusqlite::params![db::now() - 7200, tid],
+            )
+            .unwrap();
+        }
+        let a1 = eng.alerts("p1");
+        let list1 = a1["alerts"].as_array().unwrap().clone();
+        assert!(list1.iter().any(|a| a["id"] == tid.as_str()));
+        let key = list1.iter().find(|a| a["id"] == tid.as_str()).unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        eng.ack_alert(&key).unwrap();
+        let a2 = eng.alerts("p1");
+        assert!(!a2["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == tid.as_str()));
+        assert!(eng.ack_alert("").is_err());
+
+        // 备份 -> 再改 -> 安排恢复 -> 重启 -> 数据回到备份时点且行数一致
+        let bk = eng.backup_db().unwrap();
+        let fname = std::path::Path::new(bk["path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        eng.create_task(&json!({"project_id":"p1","title":"备份后新增","status":"todo"}))
+            .unwrap();
+        let n_before: i64 = eng
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE project_id='p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_before, 2);
+        assert!(eng.schedule_restore("../evil.db").is_err());
+        assert!(eng.schedule_restore("not-exist.db").is_err());
+        let sr = eng.schedule_restore(&fname).unwrap();
+        assert_eq!(sr["pending"], json!(true));
+        drop(eng);
+        let eng2 = Engine::new(None).unwrap();
+        let n_after: i64 = eng2
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE project_id='p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_after, 1, "恢复后应回到备份时点的 1 条任务");
+        let st = eng2.restore_status();
+        assert_eq!(st["ok"], json!(true), "行数校验应通过: {st}");
+        assert_eq!(st["file"].as_str().unwrap_or(""), fname);
+        // 报告导出
+        let ex = eng2.export_report("p1", 1).unwrap();
+        let p = std::path::PathBuf::from(ex["path"].as_str().unwrap());
+        assert!(p.is_file());
+        assert!(std::fs::read_to_string(&p).unwrap().contains("报告"));
+        let _ = std::fs::remove_file(&p);
+        drop(eng2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
