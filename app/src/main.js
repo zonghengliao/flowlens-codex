@@ -930,6 +930,7 @@ function drawerOverview(d) {
   const latest = d.handoffs[0];
   return `
     ${t.blocker_reason ? `<div class="alert red">${IC.alert} 阻塞原因：${esc(t.blocker_reason)}</div>` : ''}
+    ${((d.dependencies || []).length || (d.dependents || []).length) ? `<div class="sect"><h4>依赖关系</h4>${(d.dependencies || []).length ? `<div class="dep-row"><span class="dep-label">前置</span>${d.dependencies.map((x) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(x.id)}">${esc(x.title)} · ${esc(TASK_STATUS[x.status] || x.status)}</button>`).join('')}</div>` : ''}${(d.dependents || []).length ? `<div class="dep-row"><span class="dep-label">后续</span>${d.dependents.map((x) => `<button class="chip linkchip" data-act="open-task" data-id="${esc(x.id)}">${esc(x.title)} · ${esc(TASK_STATUS[x.status] || x.status)}</button>`).join('')}</div>` : ''}</div>` : ''}
     <div class="sect"><h4>任务简报</h4><div class="box prose">${esc(t.spec_md || '（未填写简报）')}</div></div>
     <div class="sect"><h4>验收标准</h4>
       ${acceptance.length ? acceptance.map((a) => `<div class="check"><span class="bx ${t.status === 'done' ? 'on' : ''}">${t.status === 'done' ? '✓' : ''}</span><span>${esc(a)}</span></div>`).join('') : '<div class="page-sub">未列验收标准</div>'}
@@ -1067,6 +1068,7 @@ function openProjectModal(p = null) {
 }
 
 function openTaskModal(parentId = '', opts = {}) {
+  const deps0 = opts.depends_on || [];
   const edit = opts.edit || null;
   const src = edit || opts.prefill || {};
   const selRole = src.role_id || 'role-dev';
@@ -1083,6 +1085,7 @@ function openTaskModal(parentId = '', opts = {}) {
       ${edit ? '' : `<div class="field"><label>父任务 <span class="hint">可选</span></label><select class="inp" name="parent_id">${parentOpts}</select></div>`}
       <div class="field"><label>角色</label><select class="inp" name="role_id">${roleOpts}</select></div>
     </div>
+    <div class="field"><label>前置任务 <span class="hint">可选，可多选；前置全部完成后本任务自动从待办转就绪</span></label><select class="inp" name="depends_on" multiple size="4">${(S.tasks || []).filter((t) => t.id !== src.id && t.project_id === S.projectId).map((t) => `<option value="${esc(t.id)}" ${(deps0 || []).includes(t.id) ? 'selected' : ''}>${esc(t.title)}（${esc(TASK_STATUS[t.status] || t.status)}）</option>`).join('')}</select></div>
     <div class="field"><label>任务简报</label><textarea class="inp" name="spec_md" rows="4" placeholder="背景、要改什么、约束…">${esc(src.spec_md || '')}</textarea></div>
     <div class="field"><label>验收标准 <span class="hint">每行一条</span></label><textarea class="inp" name="acceptance" rows="3" placeholder="构建通过&#10;单测全绿&#10;页面可打开">${esc(acc)}</textarea></div>
     <div class="form-row">
@@ -1193,12 +1196,12 @@ async function submitForm(form) {
   } else if (f === 'task') {
     const acceptance = g('acceptance').split('\n').map((x) => x.trim()).filter(Boolean);
     if (form.dataset.id) {
-      await inv('update_task', { id: form.dataset.id, title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null });
+      await inv('update_task', { id: form.dataset.id, title: g('title'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, depends_on: Array.from(form.querySelector('[name="depends_on"]').selectedOptions).map((o) => o.value) });
       closeModal(); toast('任务已更新', 'ok');
       S.detail = await inv('task_detail', { task_id: form.dataset.id }).catch(() => S.detail);
       await tick();
     } else {
-      await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, status: g('status') });
+      await inv('create_task', { project_id: S.projectId, title: g('title'), parent_id: g('parent_id'), role_id: g('role_id'), spec_md: g('spec_md'), acceptance, verify_cmd: g('verify_cmd'), budget_tokens: g('budget_tokens') ? Number(g('budget_tokens')) : null, depends_on: Array.from(form.querySelector('[name="depends_on"]')?.selectedOptions || []).map((o) => o.value), status: g('status') });
       closeModal(); toast('任务已创建', 'ok');
       await tick();
     }
