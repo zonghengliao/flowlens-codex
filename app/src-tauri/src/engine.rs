@@ -6170,6 +6170,64 @@ impl Engine {
     }
 
     /// 设置界面需要的全部信息：数据/配置/程序路径、生效值、来源
+    /// 开机自启状态（macOS：~/Library/LaunchAgents/dev.laoliu.flowlens-codex.plist）
+    pub fn autostart_status(&self) -> Value {
+        #[cfg(target_os = "macos")]
+        {
+            let path = autostart_plist_path();
+            let enabled = path.as_ref().map(|p| p.exists()).unwrap_or(false);
+            json!({
+                "supported": true,
+                "enabled": enabled,
+                "path": path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            json!({"supported": false, "enabled": false, "path": ""})
+        }
+    }
+
+    /// 打开/关闭开机自启。只写 LaunchAgent plist（下次登录生效），不立即拉起进程。
+    pub fn set_autostart(&self, on: bool) -> Result<Value, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(path) = autostart_plist_path() else {
+                return Err("取不到 HOME 目录".into());
+            };
+            if on {
+                let exe = std::env::current_exe().map_err(|e| format!("取不到程序路径：{e}"))?;
+                let exe_s = exe.to_string_lossy().replace('&', "&amp;");
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.laoliu.flowlens-codex</string>
+  <key>ProgramArguments</key><array><string>{exe_s}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+"#
+                );
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("建不了 LaunchAgents 目录：{e}"))?;
+                }
+                std::fs::write(&path, xml).map_err(|e| format!("写不了 LaunchAgent：{e}"))?;
+            } else if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| format!("删不掉 LaunchAgent：{e}"))?;
+            }
+            Ok(self.autostart_status())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = on;
+            Err("当前系统暂不支持一键开机自启".into())
+        }
+    }
+
     pub fn settings_info(&self) -> Value {
         let (codex_args, args_src) = self.codex_args();
         let codex_bin = self.codex_bin();
@@ -6231,6 +6289,7 @@ impl Engine {
             "backups": self.list_backups(),
             "auto_approve_rules": self.auto_approve_rules_text(),
             "version": env!("CARGO_PKG_VERSION"),
+            "autostart": self.autostart_status(),
         })
     }
 
@@ -7339,4 +7398,11 @@ mod mem_extract_tests {
         let again = pick_memory_lines("一切正常", &v);
         assert_eq!(again.len(), 1);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_plist_path() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join("Library/LaunchAgents/dev.laoliu.flowlens-codex.plist"))
 }

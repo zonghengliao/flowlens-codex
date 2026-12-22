@@ -1523,6 +1523,16 @@ async function act(name, el, ev) {
       break;
     }
     case 'board-role': S.boardRole = el.dataset.role || ''; renderMain(); break;
+    case 'toggle-autostart': {
+      try {
+        const on = el.dataset.on !== '1';
+        await inv('set_autostart', { on });
+        toast(on ? '已开启开机自启（下次登录生效）' : '已关闭开机自启', 'ok');
+        S.settings = await inv('settings_info');
+        renderMain();
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
     case 'save-auto-approve': {
       const ta = document.querySelector('textarea[name="auto_approve_rules"]');
       try {
@@ -2105,6 +2115,17 @@ function renderSettings() {
           <button type="button" class="btn sm" data-act="open-path" data-kind="exports">${IC.folder} 导出目录</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="app">${IC.folder} 程序目录</button>
         </div>
+      </div>
+
+      <div class="set-card">
+        <h3>常驻与开机自启</h3>
+        ${(() => {
+          const a = st.autostart || {};
+          if (!a.supported) return '<div class="set-desc">当前系统暂不支持一键开机自启。</div>';
+          return `<div class="set-desc">${a.enabled ? '已开启开机自启：登录 macOS 后自动启动本应用（LaunchAgent）。' : '未开启开机自启。'}</div>
+          <div class="path-box mono">${esc(a.path || '—')}</div>
+          <div class="set-foot"><span class="grow"></span><button type="button" class="btn ${a.enabled ? '' : 'primary'}" data-act="toggle-autostart" data-on="${a.enabled ? '1' : '0'}">${a.enabled ? '关闭开机自启' : '开启开机自启'}</button></div>`;
+        })()}
       </div>
 
       <div class="set-card">

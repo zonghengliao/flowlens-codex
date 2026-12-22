@@ -440,6 +440,14 @@ fn main() {
         })),
         "runs" => Ok(eng.runs(30)),
         "settings" => Ok(eng.settings_info()),
+        "autostart" => {
+            let on = arg(&args, "--on").unwrap_or_default();
+            if on.is_empty() {
+                Ok(eng.autostart_status())
+            } else {
+                eng.set_autostart(on == "1" || on == "true" || on == "on")
+            }
+        }
         "settings-set" => {
             let mut p = json!({});
             for (flag, key) in [

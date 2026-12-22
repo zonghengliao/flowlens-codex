@@ -433,6 +433,11 @@ fn settings_info(state: State<Engine>) -> Value {
 }
 
 #[tauri::command]
+fn set_autostart(state: State<Engine>, on: bool) -> Result<Value, String> {
+    state.set_autostart(on)
+}
+
+#[tauri::command]
 fn update_settings(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.update_settings(&payload)
 }
@@ -608,6 +613,7 @@ pub fn run() {
             set_auto_dispatch,
             audit_log,
             settings_info,
+            set_autostart,
             update_settings,
             open_path,
             notify,
