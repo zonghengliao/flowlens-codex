@@ -197,6 +197,64 @@ fn tail_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+const VERIFY_CMD_MAX_CHARS: usize = 120;
+const VERIFY_ERROR_MAX_CHARS: usize = 200;
+
+fn verification_error_line(output: &str) -> Option<&str> {
+    let mut last_non_empty = None;
+    let mut fallback_error = None;
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        last_non_empty = Some(line);
+        let lower = line.to_ascii_lowercase();
+        let is_command_echo = line.starts_with('>') || line.starts_with('$');
+        let is_strong_error = [
+            "command not found",
+            "not found",
+            "no such file",
+            "fatal",
+            "panic",
+            "traceback",
+            "exception",
+            "denied",
+            "cannot",
+            "失败",
+            "错误",
+            "异常",
+            "未找到",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+        if !is_command_echo && is_strong_error {
+            return Some(line);
+        }
+        let is_fallback_error = !is_command_echo
+            && ["error", "failed", "failure"]
+                .iter()
+                .any(|marker| lower.contains(marker));
+        if fallback_error.is_none() && is_fallback_error {
+            fallback_error = Some(line);
+        }
+    }
+    fallback_error.or(last_non_empty)
+}
+
+fn verification_failure_reason(exit: &Value, cmd: &str, output: &str) -> String {
+    let mut reason = format!(
+        "验证命令未通过（exit {}）：{}",
+        exit,
+        trim_text(cmd, VERIFY_CMD_MAX_CHARS)
+    );
+    if let Some(line) = verification_error_line(output) {
+        reason.push_str("；错误输出：");
+        reason.push_str(&trim_text(line, VERIFY_ERROR_MAX_CHARS));
+    }
+    reason
+}
+
 fn approx_tokens(s: &str) -> i64 {
     (s.chars().count() as i64) / 2
 }
@@ -2239,30 +2297,14 @@ impl Engine {
                 true,
             );
         } else {
-            let tail = trim_text(verify_result["output"].as_str().unwrap_or("").trim(), 300);
-            let tail: String = tail
-                .chars()
-                .rev()
-                .take(300)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            let reason = format!(
-                "验证命令未通过（exit {}）：{}{}{}",
-                verify_result["exit"],
-                trim_text(verify_result["cmd"].as_str().unwrap_or(""), 120),
-                if fix_rounds > 0 {
-                    format!("；已自动自修 {fix_rounds} 轮仍未通过")
-                } else {
-                    String::new()
-                },
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("；输出末尾：{tail}")
-                }
+            let mut reason = verification_failure_reason(
+                &verify_result["exit"],
+                verify_result["cmd"].as_str().unwrap_or(""),
+                verify_result["output"].as_str().unwrap_or(""),
             );
+            if fix_rounds > 0 {
+                reason.push_str(&format!("；已自动自修 {fix_rounds} 轮仍未通过"));
+            }
             self.finish_run(
                 task_id,
                 run_id,
@@ -4162,5 +4204,82 @@ mod v2_tests {
             assert!(parts.contains(&"/opt/homebrew/bin"));
         }
         assert!(resolve_codex_bin().is_some() || std::env::var("PATH").is_err());
+    }
+
+    #[test]
+    fn verification_failure_reason_keeps_error_line_with_exit_and_cmd() {
+        let reason = verification_failure_reason(
+            &json!(127),
+            "pnpm test",
+            "> app@0.1.0 test\nsh: node: command not found\n ELIFECYCLE  Test failed.",
+        );
+        assert!(reason.contains("exit 127"));
+        assert!(reason.contains("pnpm test"));
+        assert!(reason.contains("错误输出：sh: node: command not found"));
+        assert!(!reason.contains("> app@0.1.0 test"));
+        assert!(!reason.contains('\n'));
+    }
+
+    #[test]
+    fn verification_failure_reason_prefers_root_cause_over_benign_error_text() {
+        let reason = verification_failure_reason(
+            &json!(127),
+            "pnpm test",
+            "> error-app@0.1.0 test\n✓ 0 errors\nsh: node: command not found\nELIFECYCLE Test failed.",
+        );
+        assert!(reason.ends_with("；错误输出：sh: node: command not found"));
+        assert!(!reason.contains("error-app"));
+        assert!(!reason.contains("0 errors"));
+    }
+
+    #[test]
+    fn verification_failure_reason_ignores_command_echo_for_soft_error_fallback() {
+        let reason = verification_failure_reason(
+            &json!(1),
+            "pnpm test",
+            "> error-app@0.1.0 test\nunexpected response",
+        );
+        assert!(reason.ends_with("；错误输出：unexpected response"));
+    }
+
+    #[test]
+    fn verification_failure_reason_falls_back_to_last_non_empty_line() {
+        let reason = verification_failure_reason(
+            &json!(1),
+            "sh check.sh",
+            "step 1\nstep 2\n\nunexpected status\n",
+        );
+        assert!(reason.ends_with("；错误输出：unexpected status"));
+    }
+
+    #[test]
+    fn verification_failure_reason_finds_root_cause_at_end_of_long_output() {
+        let output = format!("{}\nsh: node: command not found", "构建日志\n".repeat(300));
+        assert!(output.chars().count() > 1200);
+        let reason = verification_failure_reason(&json!(127), "pnpm test", &output);
+        assert!(reason.ends_with("；错误输出：sh: node: command not found"));
+    }
+
+    #[test]
+    fn verification_failure_reason_truncates_cmd_and_error_by_chars() {
+        let cmd = "验".repeat(300);
+        let output = format!("错误：{}", "错".repeat(2000));
+        let reason = verification_failure_reason(&json!(2), &cmd, &output);
+        assert!(reason.contains("exit 2"));
+        let cmd_part = reason
+            .strip_prefix("验证命令未通过（exit 2）：")
+            .and_then(|s| s.split("；错误输出：").next())
+            .unwrap();
+        let error_part = reason.split("；错误输出：").nth(1).unwrap();
+        assert_eq!(cmd_part.chars().count(), VERIFY_CMD_MAX_CHARS + 1);
+        assert_eq!(error_part.chars().count(), VERIFY_ERROR_MAX_CHARS + 1);
+        assert!(cmd_part.ends_with('…'));
+        assert!(error_part.ends_with('…'));
+    }
+
+    #[test]
+    fn verification_failure_reason_omits_error_suffix_for_empty_output() {
+        let reason = verification_failure_reason(&json!(1), "false", "  \n\t\n");
+        assert_eq!(reason, "验证命令未通过（exit 1）：false");
     }
 }
