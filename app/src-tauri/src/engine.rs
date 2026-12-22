@@ -2552,25 +2552,10 @@ impl Engine {
             "system",
             json!({"id": hid, "files": files.len(), "summary_chars": final_text.chars().count(), "diff_files": stat_files.len(), "added": added_total, "deleted": deleted_total}),
         );
-        // 规则抽取：从结果文本里抓「约定/规则/坑/注意/教训/经验/结论：」开头的行，写成记忆候选（去重）
-        let mut extracted = 0;
-        for line in final_text.lines() {
-            if extracted >= 3 {
-                break;
-            }
-            let l = line.trim().trim_start_matches(['-', '*', ' ']).trim();
-            let Some((tag, rest)) = l.split_once(['：', ':']) else {
-                continue;
-            };
-            let tag = tag.trim();
-            if !["约定", "规则", "坑", "注意", "教训", "经验", "结论"].contains(&tag) {
-                continue;
-            }
-            let content = rest.trim();
-            if content.chars().count() < 6 || content.chars().count() > 300 {
-                continue;
-            }
-            let key = format!("auto:{}", short_hash(content));
+        // 记忆自动抽取：① 标签行（约定/规则/坑/…）② 无标签时按关键词行兜底 ③ 验证失败的首条报错
+        // 一律写成 candidate（待审校），去重靠 key=auto:<hash>，不覆盖手写记忆
+        for (kind, content) in pick_memory_lines(final_text, &verify) {
+            let key = format!("auto:{}", short_hash(&content));
             let exists: i64 = c
                 .query_row(
                     "SELECT COUNT(*) FROM memories WHERE key=? AND scope_id=?",
@@ -2582,17 +2567,12 @@ impl Engine {
                 continue;
             }
             let title: String =
-                format!("{}：{}", tag, content.chars().take(30).collect::<String>());
-            let kind = if ["坑", "注意", "教训"].contains(&tag) {
-                "pitfall"
-            } else {
-                "fact"
-            };
+                format!("自动记忆：{}", content.chars().take(30).collect::<String>());
+            let conf: f64 = if kind == "pitfall" { 0.55 } else { 0.5 };
             let _ = c.execute(
                 "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,source_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![new_id("mem"), "project", project_id, kind, key, title, content, "candidate", 0.55, json!([{"kind":"handoff","task_id":task_id,"run_id":run_id}]).to_string(), run_id, now(), now()],
+                params![new_id("mem"), "project", project_id, kind, key, title, content, "candidate", conf, json!([{"kind":"handoff","task_id":task_id,"run_id":run_id}]).to_string(), run_id, now(), now()],
             );
-            extracted += 1;
         }
         hid
     }
@@ -7231,4 +7211,132 @@ pub fn performance_of(c: &Connection) -> Value {
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false));
     out
+}
+
+fn pick_memory_lines(final_text: &str, verify: &Value) -> Vec<(&'static str, String)> {
+    const TAGS: [&str; 7] = ["约定", "规则", "坑", "注意", "教训", "经验", "结论"];
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let ok_len = |c: &str| {
+        let n = c.chars().count();
+        (6..=300).contains(&n)
+    };
+    for line in final_text.lines() {
+        if out.len() >= 3 {
+            break;
+        }
+        let l = line.trim().trim_start_matches(['-', '*', ' ']).trim();
+        let Some((tag, rest)) = l.split_once(['：', ':']) else {
+            continue;
+        };
+        let tag = tag.trim();
+        if !TAGS.contains(&tag) {
+            continue;
+        }
+        let content = rest.trim();
+        if !ok_len(content) || !seen.insert(content.to_string()) {
+            continue;
+        }
+        let kind: &'static str = if ["坑", "注意", "教训"].contains(&tag) {
+            "pitfall"
+        } else {
+            "fact"
+        };
+        out.push((kind, content.to_string()));
+    }
+    if out.is_empty() {
+        const KW: [&str; 8] = [
+            "根因",
+            "原因是",
+            "修复",
+            "失败",
+            "报错",
+            "必须",
+            "禁止",
+            "不要",
+        ];
+        const PIT: [&str; 6] = ["根因", "失败", "报错", "禁止", "不要", "原因"];
+        for line in final_text.lines() {
+            if out.len() >= 2 {
+                break;
+            }
+            let l = line
+                .trim()
+                .trim_start_matches(['-', '*', '#', ' ', '>'])
+                .trim();
+            let n = l.chars().count();
+            if !(10..=240).contains(&n) || l.starts_with("```") {
+                continue;
+            }
+            if !KW.iter().any(|k| l.contains(k)) {
+                continue;
+            }
+            if !seen.insert(l.to_string()) {
+                continue;
+            }
+            let kind: &'static str = if PIT.iter().any(|k| l.contains(k)) {
+                "pitfall"
+            } else {
+                "fact"
+            };
+            out.push((kind, l.to_string()));
+        }
+    }
+    let vok = verify.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+    if !vok {
+        let out_txt = verify.get("output").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(err) = out_txt.lines().map(|x| x.trim()).find(|x| {
+            let low = x.to_lowercase();
+            x.chars().count() >= 8
+                && (low.contains("error")
+                    || low.contains("fail")
+                    || x.contains("失败")
+                    || x.contains("错误"))
+        }) {
+            let c: String = err.chars().take(200).collect();
+            let content = format!("验证失败：{c}");
+            if seen.insert(content.clone()) {
+                out.push(("pitfall", content));
+            }
+        }
+    }
+    out.truncate(4);
+    out
+}
+
+#[cfg(test)]
+mod mem_extract_tests {
+    use super::*;
+
+    #[test]
+    fn tagged_lines_become_candidates() {
+        let text = "- 坑：构建前必须先清 target，否则磁盘爆掉\n- 约定：提交信息一律中文\n闲聊一句";
+        let out = pick_memory_lines(text, &Value::Null);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "pitfall");
+        assert!(out[0].1.contains("清 target"));
+        assert_eq!(out[1].0, "fact");
+        assert!(out[1].1.contains("中文"));
+    }
+
+    #[test]
+    fn keyword_fallback_when_no_tags() {
+        let text = "排查过程忽略\n根因是缓存文件没清理导致旧配置生效\n其余正常";
+        let out = pick_memory_lines(text, &Value::Null);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "pitfall");
+        assert!(out[0].1.contains("根因"));
+    }
+
+    #[test]
+    fn failed_verify_captures_first_error_line() {
+        let v = json!({"ok": false, "output": "running\nFAIL tests/foo.test.mjs\n1 failed"});
+        let out = pick_memory_lines("一切正常", &v);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.starts_with("验证失败："));
+        assert!(out[0].1.contains("FAIL"));
+        // 同一个验证结果再抽一次不会重复
+        let again = pick_memory_lines("一切正常", &v);
+        assert_eq!(again.len(), 1);
+    }
 }
