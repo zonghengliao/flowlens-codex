@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FlowLens Codex · 只读看板（原型）</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f2f2ee; --card:#ffffff; --ink:#22272e; --sub:#6b7280; --line:#e2e5e9; --ok:#2f855a; --warn:#b7791f; --bad:#c53030; --accent:#51697c; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#101216; --card:#191c21; --ink:#e6e8eb; --sub:#9aa3ad; --line:#2a2f36; --accent:#8fa9bd; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 -apple-system, "PingFang SC", system-ui, sans-serif; }
+  header { padding:14px 16px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:baseline; }
+  header b { font-size:16px; }
+  header span { color:var(--sub); font-size:12px; }
+  main { padding:12px; max-width:920px; margin:0 auto; display:grid; gap:10px; }
+  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+  .kpi, .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .kpi .k { color:var(--sub); font-size:11px; } .kpi .v { font-size:20px; font-weight:600; }
+  .title { font-size:12px; color:var(--sub); margin:2px 0 6px; }
+  .row { display:flex; justify-content:space-between; gap:8px; padding:6px 0; border-top:1px solid var(--line); }
+  .row:first-of-type { border-top:0; }
+  .tag { font-size:11px; padding:1px 6px; border-radius:6px; white-space:nowrap; }
+  .run { color:var(--accent); background:color-mix(in srgb, var(--accent) 14%, transparent); }
+  .done { color:var(--ok); background:color-mix(in srgb, var(--ok) 14%, transparent); }
+  .wait { color:var(--warn); background:color-mix(in srgb, var(--warn) 14%, transparent); }
+  .bad { color:var(--bad); background:color-mix(in srgb, var(--bad) 14%, transparent); }
+  .muted { color:var(--sub); font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:5px 4px; border-top:1px solid var(--line); }
+  th { border-top:0; color:var(--sub); font-weight:500; }
+  @media (max-width:520px) { .kpis { grid-template-columns:repeat(2,1fr); } }
+</style>
+</head>
+<body>
+<header><b>FlowLens · 只读看板</b><span id="ts">原型 · mock 数据</span></header>
+<main>
+  <div class="kpis">
+    <div class="kpi"><div class="k">项目</div><div class="v" id="kProj">–</div></div>
+    <div class="kpi"><div class="k">运行中</div><div class="v" id="kRun">–</div></div>
+    <div class="kpi"><div class="k">待审批</div><div class="v" id="kApp">–</div></div>
+    <div class="kpi"><div class="k">今日完成</div><div class="v" id="kDone">–</div></div>
+  </div>
+  <div class="card"><div class="title">任务（摘要）</div><div id="tasks"></div></div>
+  <div class="card"><div class="title">模型绩效</div><div id="perf"></div></div>
+  <div class="muted">原型页面：正式版由本机只读服务（127.0.0.1:8790）提供 /api/summary、/api/tasks、/api/perf，数据同源，只读无写接口。</div>
+</main>
+<script>
+const MOCK = {
+  summary: { projects: 2, running: 1, pending_approvals: 1, done_today: 3 },
+  tasks: [
+    { title: '知识库导入 模块字段映射', status: 'running', project: 'flowlens-codex', elapsed: '3m12s' },
+    { title: '审批提醒卡跳转', status: 'waiting_approval', project: 'flowlens-codex', elapsed: '—' },
+    { title: '绩效页空态', status: 'done', project: 'flowlens-codex', elapsed: '1m40s' },
+    { title: '回归测试失败重派', status: 'blocked', project: 'demo', elapsed: '—' }
+  ],
+  perf: [
+    { model: 'deepseek-flash', runs: 12, pass_rate: 75, avg: '96s' },
+    { model: 'model-a', runs: 4, pass_rate: 100, avg: '70s' }
+  ]
+};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const TAG = { running: ['运行中', 'run'], waiting_approval: ['待审批', 'wait'], done: ['完成', 'done'], blocked: ['阻塞', 'bad'] };
+function render(d) {
+  kProj.textContent = d.summary.projects; kRun.textContent = d.summary.running;
+  kApp.textContent = d.summary.pending_approvals; kDone.textContent = d.summary.done_today;
+  tasks.innerHTML = d.tasks.map((t) => {
+    const [label, cls] = TAG[t.status] || [t.status, ''];
+    return `<div class="row"><div><div>${esc(t.title)}</div><div class="muted">${esc(t.project)} · ${esc(t.elapsed)}</div></div><span class="tag ${cls}">${esc(label)}</span></div>`;
+  }).join('');
+  perf.innerHTML = `<table><thead><tr><th>模型</th><th>运行</th><th>通过率</th><th>平均耗时</th></tr></thead><tbody>${d.perf.map((p) => `<tr><td>${esc(p.model)}</td><td>${p.runs}</td><td>${p.pass_rate}%</td><td>${esc(p.avg)}</td></tr>`).join('')}</tbody></table>`;
+}
+render(MOCK);
+</script>
+</body>
+</html>
