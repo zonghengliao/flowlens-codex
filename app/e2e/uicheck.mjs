@@ -724,6 +724,12 @@ try {
   await page.waitForTimeout(600);
   const insInd = await page.locator('.insight-card .ins-item').count();
   if (insInd !== 5) throw new Error('总览执行洞察卡缺失：' + insInd);
+  const gapInfo = await page.evaluate(() => {
+    const a = document.querySelector('.insight-card').getBoundingClientRect();
+    const b = document.querySelector('.ov-grid').getBoundingClientRect();
+    return { gap: Math.round(b.top - a.bottom) };
+  });
+  if (gapInfo.gap < 12) throw new Error('执行洞察卡与下方卡片间距过小：' + gapInfo.gap + 'px');
   await shot('12-overview-insights');
   report.push('执行洞察卡 ✓');
 
