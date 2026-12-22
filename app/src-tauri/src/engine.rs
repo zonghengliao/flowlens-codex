@@ -425,6 +425,22 @@ impl Engine {
         self.reclaim_orphans();
         // 每日自动备份：20 小时内没有新备份就备一份（失败不阻塞启动）
         let _ = self.auto_backup_if_due();
+        // H2：委派任务后台自动同步（每 60 秒一次；设置 a2a_autosync=0 可关）
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static STARTED: AtomicBool = AtomicBool::new(false);
+            if !STARTED.swap(true, Ordering::SeqCst) {
+                let eng = self.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    let on = get_setting_raw(&eng.db.lock().unwrap(), "a2a_autosync").as_deref()
+                        != Some("0");
+                    if on {
+                        eng.a2a_sync_all();
+                    }
+                });
+            }
+        }
         // 兜底：所属运行早已不在进行中、却还挂着 pending 的审批，一并标失效
         {
             let c = self.db.lock().unwrap();
@@ -1222,7 +1238,11 @@ impl Engine {
         let c = self.db.lock().unwrap();
         c.execute("VACUUM INTO ?1", params![path.to_string_lossy()])
             .map_err(|e| format!("备份失败: {e}"))?;
-        // 清理旧备份，只留最近 10 份
+        // 清理旧备份，保留份数由 backup_keep 控制（默认 20，范围 5–100）
+        let keep: usize = get_setting_raw(&c, "backup_keep")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (5..=100).contains(n))
+            .unwrap_or(20);
         let mut olds: Vec<_> = std::fs::read_dir(&dir)
             .ok()
             .into_iter()
@@ -1237,7 +1257,7 @@ impl Engine {
             })
             .collect();
         olds.sort();
-        while olds.len() > 10 {
+        while olds.len() > keep {
             let p = olds.remove(0);
             let _ = std::fs::remove_file(p);
         }
@@ -1250,6 +1270,116 @@ impl Engine {
             json!({"path": path.to_string_lossy()}),
         );
         Ok(json!({"path": path.to_string_lossy(), "size": size, "kept": olds.len() + 1}))
+    }
+
+    /// H1：导出脱敏数据包（SQLite 快照，剔除所有 token/secret 设置与协作伙伴 token），写到 <data>/exports/
+    pub fn export_pack(&self) -> Result<Value, String> {
+        let dir = db::data_dir().join("exports");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+        let path = dir.join(format!("flowlens-export-{}.db", now()));
+        let c = self.db.lock().unwrap();
+        c.execute("VACUUM INTO ?1", params![path.to_string_lossy()])
+            .map_err(|e| format!("导出失败: {e}"))?;
+        let ex = rusqlite::Connection::open(&path).map_err(|e| format!("打开导出文件失败: {e}"))?;
+        let _ = ex.execute(
+            "DELETE FROM settings WHERE lower(key) LIKE '%token%' OR lower(key) LIKE '%secret%' OR lower(key) LIKE '%api_key%'",
+            [],
+        );
+        let _ = ex.execute("UPDATE a2a_peers SET token=''", []);
+        let _ = ex.execute(
+            "UPDATE settings SET value_json='\"已脱敏\"' WHERE lower(key) LIKE '%password%'",
+            [],
+        );
+        drop(ex);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        db::audit(
+            &c,
+            "human",
+            "export_pack",
+            "",
+            json!({"path": path.to_string_lossy(), "size": size}),
+        );
+        Ok(json!({"path": path.to_string_lossy(), "size": size, "sanitized": true}))
+    }
+
+    /// H1：导入外部数据包——校验完整性后复制进 backups/，走现有「重启时换库」恢复流程
+    pub fn import_pack(&self, file: &str) -> Result<Value, String> {
+        let src = PathBuf::from(db::expand_tilde(file.trim()));
+        if !src.is_file() {
+            return Err(format!("找不到数据包文件：{}", src.to_string_lossy()));
+        }
+        if src.extension().and_then(|x| x.to_str()) != Some("db") {
+            return Err("数据包必须是 .db 文件（FlowLens 导出的 SQLite 快照）".into());
+        }
+        {
+            let bc = rusqlite::Connection::open_with_flags(
+                &src,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| format!("打开数据包失败: {e}"))?;
+            let q: String = bc
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .unwrap_or_default();
+            if q != "ok" {
+                return Err("数据包完整性校验失败，不能导入".into());
+            }
+            for t in ["projects", "tasks", "settings", "task_runs"] {
+                let ok: i64 = bc
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                        params![t],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if ok == 0 {
+                    return Err(format!("数据包缺少 {t} 表，不像是 FlowLens 数据包"));
+                }
+            }
+        }
+        let dir = db::data_dir().join("backups");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+        let name = format!("flowlens-codex-import-{}.db", now());
+        std::fs::copy(&src, dir.join(&name)).map_err(|e| format!("复制数据包失败: {e}"))?;
+        let r = self.schedule_restore(&name)?;
+        Ok(json!({"pending": true, "name": name, "scheduled": r}))
+    }
+
+    /// H3：用量与耗时明细——按项目、按角色、失败原因排行、近 14 天趋势
+    pub fn insights_detail(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut projects = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT COALESCE(p.name,'未归属项目'), COUNT(r.id), COALESCE(SUM(CASE WHEN r.status='succeeded' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END),0), COALESCE(AVG(CASE WHEN r.ended_at>r.started_at THEN r.ended_at-r.started_at END),0), COALESCE(SUM(r.tokens_in+r.tokens_out),0), COALESCE(SUM(r.cost_usd),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id LEFT JOIN projects p ON p.id=t.project_id GROUP BY p.id ORDER BY COUNT(r.id) DESC",
+        ) {
+            if let Ok(rs) = st.query_map([], |r| Ok(json!({"name": db::row_str(r,0), "runs": r.get::<_, i64>(1).unwrap_or(0), "succeeded": r.get::<_, i64>(2).unwrap_or(0), "failed": r.get::<_, i64>(3).unwrap_or(0), "avg_duration_secs": r.get::<_, f64>(4).unwrap_or(0.0).round() as i64, "tokens": r.get::<_, i64>(5).unwrap_or(0), "cost_usd": r.get::<_, f64>(6).unwrap_or(0.0)}))) {
+                for x in rs.flatten() { projects.push(x); }
+            }
+        }
+        let mut roles = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT COALESCE(ro.name,'未指定角色'), COUNT(r.id), COALESCE(SUM(CASE WHEN r.status='succeeded' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END),0), COALESCE(AVG(CASE WHEN r.ended_at>r.started_at THEN r.ended_at-r.started_at END),0), COALESCE(SUM(r.tokens_in+r.tokens_out),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id LEFT JOIN roles ro ON ro.id=t.role_id GROUP BY t.role_id ORDER BY COUNT(r.id) DESC",
+        ) {
+            if let Ok(rs) = st.query_map([], |r| Ok(json!({"name": db::row_str(r,0), "runs": r.get::<_, i64>(1).unwrap_or(0), "succeeded": r.get::<_, i64>(2).unwrap_or(0), "failed": r.get::<_, i64>(3).unwrap_or(0), "avg_duration_secs": r.get::<_, f64>(4).unwrap_or(0.0).round() as i64, "tokens": r.get::<_, i64>(6-1).unwrap_or(0)}))) {
+                for x in rs.flatten() { roles.push(x); }
+            }
+        }
+        let mut failures = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT COALESCE(NULLIF(TRIM(exit_reason),''),'未记录原因') reason, COUNT(*) n FROM task_runs WHERE status='failed' GROUP BY reason ORDER BY n DESC LIMIT 8",
+        ) {
+            if let Ok(rs) = st.query_map([], |r| Ok(json!({"reason": db::row_str(r,0), "n": r.get::<_, i64>(1).unwrap_or(0)}))) {
+                for x in rs.flatten() { failures.push(x); }
+            }
+        }
+        let mut daily = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT date(started_at,'unixepoch','localtime') d, COUNT(*), COALESCE(SUM(tokens_in+tokens_out),0), COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) FROM task_runs WHERE started_at IS NOT NULL AND started_at >= strftime('%s','now','-13 days') GROUP BY d ORDER BY d ASC",
+        ) {
+            if let Ok(rs) = st.query_map([], |r| Ok(json!({"date": db::row_str(r,0), "runs": r.get::<_, i64>(1).unwrap_or(0), "tokens": r.get::<_, i64>(2).unwrap_or(0), "failed": r.get::<_, i64>(3).unwrap_or(0)}))) {
+                for x in rs.flatten() { daily.push(x); }
+            }
+        }
+        json!({"projects": projects, "roles": roles, "failures": failures, "daily": daily})
     }
 
     /// 执行质量洞察：从运行、验证、自修、审批记录汇总
@@ -4842,6 +4972,89 @@ impl Engine {
         self.a2a_task_info(task_id)
     }
 
+    /// H2：后台自动同步所有未终结的委派任务（只在状态变化时写事件/通知）
+    pub fn a2a_sync_all(&self) -> usize {
+        let rows: Vec<(String, String, String, String, String)> = {
+            let c = self.db.lock().unwrap();
+            let mut out = Vec::new();
+            if let Ok(mut st) = c.prepare(
+                "SELECT d.task_id, d.remote_task_id, COALESCE(d.remote_status,''), p.url, p.token FROM task_delegations d JOIN a2a_peers p ON p.id=d.peer_id WHERE COALESCE(d.remote_status,'') NOT IN ('done','cancelled')",
+            ) {
+                if let Ok(rs) = st.query_map([], |r| {
+                    Ok((
+                        db::row_str(r, 0),
+                        db::row_str(r, 1),
+                        db::row_str(r, 2),
+                        db::row_str(r, 3),
+                        db::row_str(r, 4),
+                    ))
+                }) {
+                    for x in rs.flatten() {
+                        out.push(x);
+                    }
+                }
+            }
+            out
+        };
+        let mut changed = 0;
+        for (task_id, remote_id, old_status, url, token) in rows {
+            let resp = match crate::a2a::http_json(
+                "GET",
+                &format!("{url}/tasks/{remote_id}"),
+                &token,
+                None,
+            ) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let rstatus = resp
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            {
+                let c = self.db.lock().unwrap();
+                let _ = c.execute(
+                    "UPDATE task_delegations SET remote_status=?, remote_json=?, updated_at=? WHERE task_id=?",
+                    params![rstatus, resp.to_string(), now(), task_id],
+                );
+            }
+            if rstatus != old_status {
+                changed += 1;
+                let title: String = {
+                    let c = self.db.lock().unwrap();
+                    c.query_row(
+                        "SELECT title FROM tasks WHERE id=?",
+                        params![task_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default()
+                };
+                let text = format!("委派任务「{title}」对端状态：{} → {}", old_status, rstatus);
+                if let Ok(c) = self.db.lock() {
+                    db::event(
+                        &c,
+                        Some(&task_id),
+                        None,
+                        "a2a_remote_update",
+                        "system",
+                        json!({"old": old_status, "new": rstatus, "remote_task_id": remote_id}),
+                    );
+                    db::audit(
+                        &c,
+                        "system",
+                        "a2a_remote_update",
+                        &task_id,
+                        json!({"old": old_status, "new": rstatus}),
+                    );
+                }
+                let _ = crate::os_notify("FlowLens · 委派状态更新", &text);
+                fire_webhook(&self.db, "a2a_remote_update", Some(&task_id), &text);
+            }
+        }
+        changed
+    }
+
     pub fn a2a_sync(&self, task_id: &str) -> Result<Value, String> {
         let (remote_id, url, token) = {
             let c = self.db.lock().unwrap();
@@ -6666,7 +6879,7 @@ impl Engine {
                     .unwrap_or(false),
             )
         };
-        json!({
+        let mut v = json!({
             "embedding_enabled": emb_enabled,
             "embedding_url": emb_url,
             "embedding_model": emb_model,
@@ -6708,7 +6921,13 @@ impl Engine {
             "auto_approve_rules": self.auto_approve_rules_text(),
             "version": env!("CARGO_PKG_VERSION"),
             "autostart": self.autostart_status(),
-        })
+        });
+        v["a2a_autosync"] = json!(
+            get_setting_raw(&self.db.lock().unwrap(), "a2a_autosync").as_deref() != Some("0")
+        );
+        v["backup_keep"] = json!(get_setting_raw(&self.db.lock().unwrap(), "backup_keep")
+            .unwrap_or_else(|| "20".to_string()));
+        v
     }
 
     /// 保存设置。data_dir 写进 config.json（启动期生效，需要重启）；
@@ -6765,6 +6984,8 @@ impl Engine {
                 "a2a_enabled",
                 "a2a_port",
                 "a2a_token",
+                "a2a_autosync",
+                "backup_keep",
             ] {
                 if let Some(v) = p.get(key).and_then(|x| x.as_str()) {
                     let t = v.trim();
@@ -6778,6 +6999,12 @@ impl Engine {
                             match t.parse::<usize>() {
                                 Ok(n) if (1..=8).contains(&n) => {}
                                 _ => return Err(format!("并发上限要填 1–8 的整数：{t}")),
+                            }
+                        }
+                        if key == "backup_keep" {
+                            match t.parse::<usize>() {
+                                Ok(n) if (5..=100).contains(&n) => {}
+                                _ => return Err(format!("备份保留份数要填 5–100 的整数：{t}")),
                             }
                         }
                         if key == "readonly_port" {

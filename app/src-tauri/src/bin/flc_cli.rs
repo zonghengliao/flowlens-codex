@@ -416,6 +416,12 @@ fn main() {
             arg(&args, "--days").and_then(|x| x.parse().ok()).unwrap_or(1),
         ),
         "restore-status" => Ok(eng.restore_status()),
+        "export-pack" => eng.export_pack().map_err(|e| format!("错误: {e}")),
+        "import-pack" => eng
+            .import_pack(&arg(&args, "--file").unwrap_or_default())
+            .map_err(|e| format!("错误: {e}")),
+        "insights-detail" => Ok(eng.insights_detail()),
+        "a2a-sync-all" => Ok(json!({"changed": eng.a2a_sync_all()})),
         "schedule-restore" => eng.schedule_restore(&arg(&args, "--name").unwrap_or_default()),
         "task-diff" => Ok(eng.task_diff(&arg(&args, "--id").unwrap_or_default())),
         "pre-review" => eng.pre_review(&arg(&args, "--id").unwrap_or_default()),

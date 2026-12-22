@@ -495,7 +495,7 @@ function renderOverview() {
 
   const insightCard = `
   <div class="glass insight-card">
-    <div class="card-head"><div class="card-title"><span class="dot"></span>执行洞察</div><span class="chip">累计 ${ins.runs_total || 0} 次运行</span></div>
+    <div class="card-head"><div class="card-title"><span class="dot"></span>执行洞察</div><span class="chip">累计 ${ins.runs_total || 0} 次运行</span><button type="button" class="btn sm ghost" style="margin-left:auto" data-act="usage-detail">耗时与用量明细</button></div>
     <div class="ins-grid">
       <div class="ins-item"><b>${ins.verify_rate ?? 0}%</b><span>验证通过率（${ins.verify_ok || 0}/${ins.verify_total || 0}）</span></div>
       <div class="ins-item"><b>${ins.runs_total ? fmtDuration(ins.avg_duration_secs || 0) : '—'}</b><span>平均运行时长</span></div>
@@ -1095,7 +1095,7 @@ function drawerA2a(d) {
     ? `<div class="box"><div class="kv-row"><b>委派给</b><span>${esc(dg.peer_name || dg.peer_id)}（${esc(dg.peer_url || '')}）</span></div>
         <div class="kv-row"><b>对端任务</b><span class="mono">${esc(dg.remote_task_id)}</span></div>
         <div class="kv-row"><b>对端状态</b><span class="chip ${dg.remote_status === 'done' ? 'lime' : dg.remote_status === 'blocked' ? 'red' : ''}">${esc(dg.remote_status || '—')}</span></div>
-        <div class="set-foot" style="margin-top:10px"><button type="button" class="btn sm" data-act="sync-delegate" data-id="${esc(t.id)}">同步对端状态</button></div></div>`
+        <div class="set-foot" style="margin-top:10px"><button type="button" class="btn sm" data-act="sync-delegate" data-id="${esc(t.id)}">同步对端状态</button><span class="hint">${(S.settings && S.settings.a2a_autosync === false) ? '自动同步已关闭' : '每 60 秒自动同步'}</span></div></div>`
     : `<div class="empty">这个任务还没有对外委派。选一个协作伙伴，把任务派给对方团队的 agent；委派不会改变本任务状态，对端进展可随时同步回来。</div>`;
   const msgs = (d.a2a_messages || []);
   return `
@@ -1624,6 +1624,62 @@ async function act(name, el, ev) {
         S.settings = await inv('settings_info');
         renderMain();
         toast('A2A 设置已保存', 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'toggle-a2a-autosync': {
+      const on = el.dataset.on === '1' ? '0' : '1';
+      try {
+        await inv('update_settings', { a2a_autosync: on });
+        S.settings = await inv('settings_info');
+        renderMain();
+        toast(on === '1' ? '委派任务已开启自动同步（60 秒）' : '委派任务自动同步已关闭', 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'save-backup-keep': {
+      try {
+        await inv('update_settings', { backup_keep: g('backup_keep') || '20' });
+        S.settings = await inv('settings_info');
+        renderMain();
+        toast('备份保留份数已保存', 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'export-pack': {
+      try {
+        toast('正在导出数据包…', 'ok');
+        const r = await inv('export_pack');
+        toast(`已导出脱敏数据包（${fmtBytes(r.size || 0)}）：${r.path}`, 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'import-pack': {
+      const f = window.prompt('输入数据包 .db 的完整路径（导出得到的 flowlens-export-*.db）：', '');
+      if (!f) break;
+      if (!window.confirm('确认导入这个数据包？当前数据会先自动留一份安全备份，导入后应用重启生效。')) break;
+      try {
+        await inv('import_pack', { file: f.trim() });
+        toast('已安排导入，正在重启应用…', 'ok');
+        setTimeout(() => { inv('restart_app').catch(() => {}); }, 800);
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'usage-detail': {
+      try {
+        const u = await inv('insights_detail');
+        const row = (a,b,c,d,e) => `<tr><td>${esc(a)}</td><td>${b}</td><td>${c}</td><td>${d}</td><td>${e}</td></tr>`;
+        const proj = (u.projects || []).map((p) => row(p.name, p.runs, fmtDuration(p.avg_duration_secs || 0), fmtNum(p.tokens || 0), `$${(p.cost_usd || 0).toFixed(2)}`)).join('') || '<tr><td colspan="5" class="hint">暂无运行记录</td></tr>';
+        const role = (u.roles || []).map((p) => row(p.name, p.runs, fmtDuration(p.avg_duration_secs || 0), fmtNum(p.tokens || 0), p.failed)).join('') || '<tr><td colspan="5" class="hint">暂无运行记录</td></tr>';
+        const fail = (u.failures || []).map((f) => `<div class="kv-row"><span class="grow" style="white-space:normal">${esc(f.reason)}</span><b>${f.n} 次</b></div>`).join('') || '<div class="hint">没有失败运行</div>';
+        const days = (u.daily || []).slice(-7).map((d) => row(d.date, d.runs, fmtNum(d.tokens || 0), d.failed, '')).join('') || '<tr><td colspan="5" class="hint">近 14 天暂无运行</td></tr>';
+        const tbl = (head, rows) => `<div class="box" style="overflow:auto;max-height:30vh"><table style="width:100%;font-size:12.5px;border-collapse:collapse"><thead><tr>${head.map((h) => `<th style="text-align:left;padding:4px 8px">${h}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
+        openModal(`<div class="modal" style="width:min(760px,94vw)"><h3>耗时与用量明细</h3>
+          <div class="sect"><h4>按项目</h4>${tbl(['项目','运行','平均耗时','Tokens','费用'], proj)}</div>
+          <div class="sect"><h4>按角色</h4>${tbl(['角色','运行','平均耗时','Tokens','失败'], role)}</div>
+          <div class="sect"><h4>失败原因排行</h4><div class="box">${fail}</div></div>
+          <div class="sect"><h4>近 7 天趋势</h4>${tbl(['日期','运行','Tokens','失败',''], days)}</div>
+          <div class="mfoot"><button type="button" class="btn ghost" data-act="close-modal">关闭</button></div></div>`);
       } catch (e) { toast(String(e), 'err'); }
       break;
     }
@@ -2217,7 +2273,7 @@ function renderSettings() {
           ${metaitem('程序所在目录', st.app_dir)}
           ${metaitem('版本', `v${st.version} · 并发 ${st.wip_global ?? 2}/${st.wip_per_project ?? 1}`)}
         </div>
-        <div class="set-desc" style="margin-top:12px">备份策略：点按钮立即备份；此外应用启动时若距上次备份超过 20 小时会自动备一份。快照写到数据目录 <code>backups/</code>，只保留最近 10 份。</div>
+        <div class="set-desc" style="margin-top:12px">备份策略：点按钮立即备份；此外应用启动时若距上次备份超过 20 小时会自动备一份。快照写到数据目录 <code>backups/</code>，保留份数 <input id="backup_keep" type="number" min="5" max="100" value="${esc(st.backup_keep || '20')}" style="width:64px;display:inline-block;padding:2px 6px"> 份 <button type="button" class="btn sm ghost" data-act="save-backup-keep">保存</button>。也可以导出脱敏数据包（不含 token/密钥）带到另一台机器导入恢复。</div>
         ${(st.backups || []).length ? `<div class="bk-list">${(st.backups || []).slice(0, 5).map((b) => `<div class="bk-row"><span class="mono">${esc(b.name)}</span><span>${fmtBytes(b.size)}</span><span>${esc(relTimeStable(b.mtime))}</span></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有备份文件。</div>'}
         ${S.lastRestore && S.lastRestore.file ? `<div class="hint" style="margin-top:8px">上次恢复：<code>${esc(S.lastRestore.file)}</code> · ${S.lastRestore.ok ? '行数一致' : '校验未通过：' + esc((S.lastRestore.mismatched || []).join('；') || S.lastRestore.error || '')} · ${esc(relTimeStable(S.lastRestore.at || 0))}</div>` : ''}
         <div class="set-foot">
@@ -2225,6 +2281,8 @@ function renderSettings() {
           <button type="button" class="btn sm" data-act="open-path" data-kind="worktrees">${IC.folder} worktrees</button>
           <button type="button" class="btn sm primary" data-act="backup-db">立即备份数据库</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="backups">${IC.folder} 备份目录</button>
+          <button type="button" class="btn sm" data-act="export-pack">导出脱敏数据包</button>
+          <button type="button" class="btn sm" data-act="import-pack">导入数据包</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="exports">${IC.folder} 导出目录</button>
           <button type="button" class="btn sm" data-act="open-path" data-kind="app">${IC.folder} 程序目录</button>
         </div>
@@ -2256,11 +2314,11 @@ function renderSettings() {
 
       <div class="set-card">
         <h3>A2A 协作入口（可选）</h3>
-        <div class="set-desc">开启后在本机回环（127.0.0.1）提供 A2A-lite 接口：外部 agent 凭 token 可提交任务、查询任务状态（POST /tasks、GET /tasks/{id}、GET /tasks、GET /.well-known/agent-card.json）。必须配置 token 才能开启，默认关闭。</div>
+        <div class="set-desc">开启后在本机回环（127.0.0.1）提供 A2A-lite 接口：外部 agent 凭 token 可提交任务、查询任务状态（POST /tasks、GET /tasks/{id}、GET /tasks、GET /.well-known/agent-card.json）。必须配置 token 才能开启，默认关闭。对外委派的任务默认每 60 秒自动拉取一次对端状态，变化时写事件并弹桌面通知。</div>
         <div class="set-desc mono">${esc((st.a2a_enabled ? '已开启' : '已关闭') + ' · 端口 ' + (st.a2a_port || 8791) + (st.a2a_port_listening ? '（监听中）' : '') + (st.a2a_token_set ? ' · token 已配置' : ' · 未配置 token'))}</div>
         <div class="field"><label>端口</label><input id="a2a_port" type="number" value="${esc(st.a2a_port || 8791)}"></div>
         <div class="field"><label>Token <span class="hint">留空表示不修改</span></label><input id="a2a_token" type="password" placeholder="${st.a2a_token_set ? '已配置，留空不改' : '设置一个 token'}"></div>
-        <div class="set-foot"><button type="button" class="btn" data-act="save-a2a">保存 A2A 设置</button><span class="grow"></span><button type="button" class="btn ${st.a2a_enabled ? '' : 'primary'}" data-act="toggle-a2a" data-on="${st.a2a_enabled ? '1' : '0'}">${st.a2a_enabled ? '关闭 A2A' : '开启 A2A'}</button></div>
+        <div class="set-foot"><button type="button" class="btn" data-act="save-a2a">保存 A2A 设置</button><button type="button" class="btn sm" data-act="toggle-a2a-autosync" data-on="${st.a2a_autosync ? '1' : '0'}">委派自动同步：${st.a2a_autosync ? '已开启' : '已关闭'}</button><span class="grow"></span><button type="button" class="btn ${st.a2a_enabled ? '' : 'primary'}" data-act="toggle-a2a" data-on="${st.a2a_enabled ? '1' : '0'}">${st.a2a_enabled ? '关闭 A2A' : '开启 A2A'}</button></div>
       </div>
 
       <div class="set-card">

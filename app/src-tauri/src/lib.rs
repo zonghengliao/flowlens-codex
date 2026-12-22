@@ -195,6 +195,21 @@ fn restore_status(state: State<Engine>) -> Value {
 }
 
 #[tauri::command]
+fn export_pack(state: State<Engine>) -> Result<Value, String> {
+    state.export_pack()
+}
+
+#[tauri::command]
+fn import_pack(state: State<Engine>, file: String) -> Result<Value, String> {
+    state.import_pack(&file)
+}
+
+#[tauri::command]
+fn insights_detail(state: State<Engine>) -> Value {
+    state.insights_detail()
+}
+
+#[tauri::command]
 fn schedule_restore(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.schedule_restore(&s(&payload, "name"))
 }
@@ -489,7 +504,7 @@ fn notify(payload: Value) -> Result<Value, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn os_notify(title: &str, body: &str) -> std::io::Result<()> {
+pub fn os_notify(title: &str, body: &str) -> std::io::Result<()> {
     let script = format!(
         "display notification {} with title {} subtitle \"FlowLens Codex\"",
         applescript_str(body),
@@ -505,7 +520,7 @@ fn os_notify(title: &str, body: &str) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn os_notify(_title: &str, _body: &str) -> std::io::Result<()> {
+pub fn os_notify(_title: &str, _body: &str) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -640,6 +655,9 @@ pub fn run() {
             eval_run,
             eval_report,
             restore_status,
+            export_pack,
+            import_pack,
+            insights_detail,
             schedule_restore,
             restart_app,
             alerts,
