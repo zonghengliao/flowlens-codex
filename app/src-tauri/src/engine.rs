@@ -1539,7 +1539,6 @@ impl Engine {
         let mut out: Vec<(String, u64, i64)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                let p = e.path();
                 let name = e.file_name().to_string_lossy().to_string();
                 if !(name.starts_with("flowlens-codex-") && name.ends_with(".db")) {
                     continue;
@@ -4362,12 +4361,12 @@ impl Engine {
             );
         }
         let mut created = 0;
-        let mut put = |key: &str,
-                       kind: &str,
-                       title: String,
-                       content: String,
-                       conf: f64,
-                       created: &mut i32| {
+        let put = |key: &str,
+                   kind: &str,
+                   title: String,
+                   content: String,
+                   conf: f64,
+                   created: &mut i32| {
             let exists: i64 = c
                 .query_row(
                     "SELECT COUNT(*) FROM memories WHERE key=? AND scope_id=?",
