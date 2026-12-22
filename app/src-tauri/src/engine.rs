@@ -667,7 +667,8 @@ impl Engine {
                    (SELECT id FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run,
                    (SELECT status FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run_status,
                    (SELECT started_at FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_run_started,
-                   (SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_tokens
+                   (SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs rr WHERE rr.task_id=t.id ORDER BY attempt DESC LIMIT 1) AS last_tokens,
+                   t.archived_at
                    FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.project_id=?1 AND t.deleted_at IS NULL ORDER BY COALESCE(t.parent_id,''), t.sort ASC, t.created_at ASC";
         if let Ok(mut st) = c.prepare(sql) {
             if let Ok(rows) = st.query_map(params![project_id], |r| {
@@ -684,6 +685,7 @@ impl Engine {
                     "child_total": r.get::<_, i64>(17).unwrap_or(0), "child_done": r.get::<_, i64>(18).unwrap_or(0),
                     "last_run": r.get::<_, Option<String>>(19).ok().flatten(), "last_run_status": r.get::<_, Option<String>>(20).ok().flatten(),
                     "last_run_started": r.get::<_, Option<i64>>(21).ok().flatten(), "last_tokens": r.get::<_, i64>(22).unwrap_or(0),
+                    "archived_at": r.get::<_, Option<i64>>(23).ok().flatten(),
                 }))
             }) {
                 for x in rows.flatten() { out.push(x); }
@@ -2767,6 +2769,58 @@ impl Engine {
         Ok(())
     }
 
+    /// 归档任务：只有已完成 / 已取消的任务能归档（归档后从原泳道移入「已归档」泳道，状态本身不变）
+    pub fn archive_task(&self, task_id: &str) -> Result<(), String> {
+        let c = self.db.lock().unwrap();
+        let (status, archived): (String, Option<i64>) = c
+            .query_row(
+                "SELECT status, archived_at FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        if archived.is_some() {
+            return Err("任务已经归档".into());
+        }
+        if status != "done" && status != "cancelled" {
+            return Err(format!(
+                "只有已完成或已取消的任务能归档，当前状态为 {status}"
+            ));
+        }
+        let t = now();
+        c.execute(
+            "UPDATE tasks SET archived_at=?, updated_at=? WHERE id=?",
+            params![t, t, task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        db::event(&c, Some(task_id), None, "archived", "human", json!({}));
+        db::audit(&c, "human", "task_archive", task_id, json!({}));
+        Ok(())
+    }
+
+    /// 取消归档：回到原泳道（已完成 / 已取消）
+    pub fn unarchive_task(&self, task_id: &str) -> Result<(), String> {
+        let c = self.db.lock().unwrap();
+        let archived: Option<i64> = c
+            .query_row(
+                "SELECT archived_at FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "任务不存在".to_string())?;
+        if archived.is_none() {
+            return Err("任务未归档".into());
+        }
+        c.execute(
+            "UPDATE tasks SET archived_at=NULL, updated_at=? WHERE id=?",
+            params![now(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        db::event(&c, Some(task_id), None, "unarchived", "human", json!({}));
+        db::audit(&c, "human", "task_unarchive", task_id, json!({}));
+        Ok(())
+    }
+
     /// 把已取消的任务移回待办（cancelled → todo），之后可重新派发
     pub fn reopen_task(&self, task_id: &str) -> Result<(), String> {
         let c = self.db.lock().unwrap();
@@ -2789,7 +2843,7 @@ impl Engine {
                 SELECT ch.id FROM tasks ch JOIN sub ON ch.parent_id=sub.id
                  WHERE ch.status='cancelled' AND ch.deleted_at IS NULL
              )
-             UPDATE tasks SET status='todo', updated_at=?2
+             UPDATE tasks SET status='todo', updated_at=?2, archived_at=NULL
               WHERE id IN (SELECT id FROM sub)",
             params![task_id, t],
         )
@@ -2817,9 +2871,9 @@ impl Engine {
         let c = self.db.lock().unwrap();
         let task: Value = c
             .query_row(
-                "SELECT t.id,t.project_id,t.parent_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.blocker_reason,t.created_at,t.started_at,t.done_at,r.name,r.sandbox,t.sort FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=? AND t.deleted_at IS NULL",
+                "SELECT t.id,t.project_id,t.parent_id,t.title,t.status,t.role_id,t.spec_md,t.acceptance_json,t.verify_cmd,t.budget_tokens,t.blocker_reason,t.created_at,t.started_at,t.done_at,r.name,r.sandbox,t.sort,t.archived_at FROM tasks t LEFT JOIN roles r ON r.id=t.role_id WHERE t.id=? AND t.deleted_at IS NULL",
                 params![task_id],
-                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "parent_id": r.get::<_, Option<String>>(2).ok().flatten(), "title": db::row_str(r,3), "status": db::row_str(r,4), "role_id": db::row_str(r,5), "spec_md": db::row_str(r,6), "acceptance": db::row_json(r,7, json!([])), "verify_cmd": r.get::<_, Option<String>>(8).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(9).ok().flatten(), "blocker_reason": r.get::<_, Option<String>>(10).ok().flatten(), "created_at": r.get::<_, i64>(11).unwrap_or(0), "started_at": r.get::<_, Option<i64>>(12).ok().flatten(), "done_at": r.get::<_, Option<i64>>(13).ok().flatten(), "role_name": db::row_str(r,14), "sandbox": db::row_str(r,15)})),
+                |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "parent_id": r.get::<_, Option<String>>(2).ok().flatten(), "title": db::row_str(r,3), "status": db::row_str(r,4), "role_id": db::row_str(r,5), "spec_md": db::row_str(r,6), "acceptance": db::row_json(r,7, json!([])), "verify_cmd": r.get::<_, Option<String>>(8).ok().flatten(), "budget_tokens": r.get::<_, Option<i64>>(9).ok().flatten(), "blocker_reason": r.get::<_, Option<String>>(10).ok().flatten(), "created_at": r.get::<_, i64>(11).unwrap_or(0), "started_at": r.get::<_, Option<i64>>(12).ok().flatten(), "done_at": r.get::<_, Option<i64>>(13).ok().flatten(), "role_name": db::row_str(r,14), "sandbox": db::row_str(r,15), "sort": r.get::<_, i64>(16).unwrap_or(0), "archived_at": r.get::<_, Option<i64>>(17).ok().flatten()})),
             )
             .map_err(|_| "任务不存在".to_string())?;
         let runs: Vec<Value> = {

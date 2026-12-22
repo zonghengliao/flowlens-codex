@@ -160,7 +160,15 @@ fn main() {
                 .map_err(|e| format!("错误: {e}")),
             None => Ok(eng.list_auto_approve_rules()),
         },
-        "reopen" => eng
+"task-archive" => eng
+            .archive_task(&arg(&args, "--id").unwrap_or_default())
+            .map(|_| json!({"ok": true}))
+            .map_err(|e| format!("错误: {e}")),
+        "task-unarchive" => eng
+            .unarchive_task(&arg(&args, "--id").unwrap_or_default())
+            .map(|_| json!({"ok": true}))
+            .map_err(|e| format!("错误: {e}")),
+                "reopen" => eng
             .reopen_task(&arg(&args, "--id").unwrap_or_default())
             .map(|_| json!({"ok": true}))
             .map_err(|e| format!("错误: {e}")),

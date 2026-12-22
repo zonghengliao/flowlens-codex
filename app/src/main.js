@@ -569,13 +569,16 @@ function taskCard(t) {
       ${t.status === 'ready' ? '<span class="chip cyan">就绪</span>' : ''}
       ${t.status === 'blocked' ? '<span class="chip red">阻塞</span>' : ''}
       ${t.status === 'cancelled' ? '<span class="chip">已取消</span>' : ''}
+      ${t.archived_at ? '<span class="chip">已归档</span>' : ''}
       ${childInfo}
       ${t.acceptance?.length ? `<span class="chip">${t.acceptance.length} 条验收</span>` : ''}
     </div>
     ${t.status === 'blocked' ? `<div class="tblock" title="${esc(t.blocker_reason || '')}">${esc(String(t.blocker_reason || '已阻塞，可直接重新派发').slice(0, 90))}</div>` : ''}
     <div class="tfoot"><span>${esc(relTimeStable(t.last_run_started || t.created_at))}</span>${tokens}</div>
     ${t.status === 'blocked' ? `<button class="btn primary sm card-retry" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>` : ''}
-    ${t.status === 'cancelled' ? `<button class="btn ghost sm card-retry" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button>` : ''}
+    ${t.status === 'cancelled' && !t.archived_at ? `<button class="btn ghost sm card-retry" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button>` : ''}
+    ${t.archived_at ? `<button class="btn ghost sm card-retry" data-act="unarchive-task" data-id="${esc(t.id)}">取消归档</button>` : ''}
+    ${(t.status === 'done' || t.status === 'cancelled') && !t.archived_at ? `<button class="btn ghost sm card-retry" data-act="archive-task" data-id="${esc(t.id)}">归档</button>` : ''}
   </div>`;
 }
 
@@ -595,7 +598,7 @@ function renderBoard() {
   const sorted = sortTasksByTree(shown);
   const cols = groupBoard(sorted);
   const defs = [
-    ['todo', '待办 / 就绪'], ['running', '运行中'], ['review', '待验收'], ['done', '已完成'], ['blocked', '阻塞'], ['cancelled', '已取消'],
+    ['todo', '待办 / 就绪'], ['running', '运行中'], ['review', '待验收'], ['done', '已完成'], ['blocked', '阻塞'], ['cancelled', '已取消'], ['archived', '已归档'],
   ];
   const roleChips = [`<button class="chipbtn ${!rq ? 'on' : ''}" data-act="board-role" data-role="">全部角色</button>`]
     .concat((S.roles || []).map((r) => `<button class="chipbtn ${rq === r.id ? 'on' : ''}" data-act="board-role" data-role="${esc(r.id)}">${ROLE_ICON[r.id] || '🤖'} ${esc(r.name)}</button>`)).join('');
@@ -824,7 +827,11 @@ function renderDrawer() {
   let acts = '';
   if (st === 'todo' || st === 'ready') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 派发</button>`;
   if (st === 'blocked') acts += `<button class="btn primary sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
-  if (st === 'cancelled') acts += `<button class="btn primary sm" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button><button class="btn ghost sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
+  if (t.archived_at) {
+    acts += `<button class="btn ghost sm" data-act="unarchive-task" data-id="${esc(t.id)}">取消归档</button>`;
+  } else if (st === 'cancelled') {
+    acts += `<button class="btn primary sm" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button><button class="btn ghost sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
+  }
   if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
   if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
   acts += `<button class="btn ghost sm" data-act="export-task" data-id="${esc(t.id)}">${IC.file || IC.download || ''} 导出 .md</button>`;
@@ -832,6 +839,7 @@ function renderDrawer() {
   acts += `<button class="btn ghost sm" data-act="clone-task" data-id="${esc(t.id)}">复制</button>`;
   acts += `<button class="btn ghost sm" data-act="task-as-template" data-id="${esc(t.id)}">存为模板</button>`;
   if (st !== 'done' && st !== 'cancelled') acts += `<button class="btn ghost sm" data-act="cancel-task" data-id="${esc(t.id)}">取消任务</button>`;
+  if ((st === 'done' || st === 'cancelled') && !t.archived_at) acts += `<button class="btn ghost sm" data-act="archive-task" data-id="${esc(t.id)}">归档</button>`;
   if (st !== 'running') acts += `<button class="btn ghost sm danger-text" data-act="delete-task" data-id="${esc(t.id)}">删除</button>`;
 
   setHtml(headEl, `<div class="drawer-top"><h2>${esc(t.title)}</h2><button class="xbtn" data-act="close-drawer">${IC.x}</button></div>
@@ -1329,6 +1337,14 @@ async function act(name, el, ev) {
     case 'reject': openRejectModal(id); break;
     case 'reopen-task': {
       try { await inv('reopen_task', { task_id: id }); toast('已移回待办', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'archive-task': {
+      try { await inv('archive_task', { task_id: id }); toast('已归档', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'unarchive-task': {
+      try { await inv('unarchive_task', { task_id: id }); toast('已取消归档', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
       break;
     }
     case 'cancel-task': {

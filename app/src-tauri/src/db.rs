@@ -229,6 +229,22 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE task_runs ADD COLUMN owner_pid INTEGER", [])
             .map_err(|e| format!("升级任务运行表失败: {e}"))?;
     }
+    // 旧库升级：任务归档时间（NULL = 未归档）
+    let has_archived = conn
+        .prepare("PRAGMA table_info(tasks)")
+        .and_then(|mut st| {
+            let v: Vec<String> = st
+                .query_map([], |r| r.get::<_, String>(1))?
+                .flatten()
+                .collect();
+            Ok(v)
+        })
+        .map(|v| v.iter().any(|c| c == "archived_at"))
+        .unwrap_or(true);
+    if !has_archived {
+        conn.execute("ALTER TABLE tasks ADD COLUMN archived_at INTEGER", [])
+            .map_err(|e| format!("升级任务表失败: {e}"))?;
+    }
     Ok(())
 }
 

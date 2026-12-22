@@ -71,8 +71,9 @@ export const MEM_KIND = { pitfall: '坑点', convention: '规约', decision: '�
 
 /** 看板分列：todo 列合并 todo+ready；done 只放已完成，已取消单独一列（不算完成，可重新派发） */
 export function groupBoard(tasks) {
-  const cols = { todo: [], running: [], review: [], done: [], blocked: [], cancelled: [] };
+  const cols = { todo: [], running: [], review: [], done: [], blocked: [], cancelled: [], archived: [] };
   for (const t of tasks || []) {
+    if (t.archived_at) { cols.archived.push(t); continue; }
     const s = STATUS[t.status] || STATUS.todo;
     cols[s.col].push(t);
   }

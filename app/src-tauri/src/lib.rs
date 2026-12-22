@@ -154,6 +154,18 @@ fn reopen_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn archive_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.archive_task(&s(&payload, "task_id"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
+fn unarchive_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.unarchive_task(&s(&payload, "task_id"))?;
+    Ok(json!({"ok": true}))
+}
+
+#[tauri::command]
 fn cancel_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.cancel_task(&s(&payload, "task_id"))?;
     Ok(json!({"ok": true}))
@@ -350,6 +362,8 @@ pub fn run() {
             approve_approval,
             review_task,
             cancel_task,
+            archive_task,
+            unarchive_task,
             reopen_task,
             update_task,
             delete_task,
@@ -934,6 +948,52 @@ mod tests {
         let bp = std::path::PathBuf::from(b["path"].as_str().unwrap());
         assert!(bp.exists() && bp.metadata().unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn archive_task_only_done_or_cancelled_and_can_unarchive() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        let p = eng
+            .create_project(&json!({"name":"P","repo_path":repo.to_string_lossy()}))
+            .unwrap();
+        let pid = p["id"].as_str().unwrap().to_string();
+        let t = eng
+            .create_task(
+                &json!({"project_id":pid,"title":"归档测试","spec":"x","role_id":"role-dev"}),
+            )
+            .unwrap();
+        let tid = t["id"].as_str().unwrap().to_string();
+        // todo 不能归档
+        assert!(eng.archive_task(&tid).is_err());
+        eng.cancel_task(&tid).unwrap();
+        eng.archive_task(&tid).unwrap();
+        assert!(eng.archive_task(&tid).is_err(), "重复归档应报错");
+        let d = eng.task_detail(&tid).unwrap();
+        assert!(d["task"]["archived_at"].as_i64().is_some());
+        assert_eq!(d["task"]["status"], "cancelled", "归档不改原始状态");
+        // 归档后重开待办要清掉归档标记
+        eng.reopen_task(&tid).unwrap();
+        let d2 = eng.task_detail(&tid).unwrap();
+        assert!(
+            d2["task"]["archived_at"].is_null(),
+            "重开待办应清除归档标志"
+        );
+        // 未归档的取消任务取消归档应报错
+        eng.unarchive_task(&tid).unwrap_err();
+        eng.cancel_task(&tid).unwrap();
+        eng.archive_task(&tid).unwrap();
+        eng.unarchive_task(&tid).unwrap();
+        let d3 = eng.task_detail(&tid).unwrap();
+        assert!(d3["task"]["archived_at"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

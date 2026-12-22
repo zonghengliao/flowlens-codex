@@ -87,6 +87,8 @@ function invokeMap(cmd, p = {}) {
     case 'review_task': return cli(['review', '--id', s(p.task_id), ...(p.pass ? ['--pass'] : []), ...opt('--note', p.note), ...(p.force ? ['--force'] : [])]);
     case 'cancel_task': return cli(['cancel', '--id', s(p.task_id)]);
     case 'reopen_task': return cli(['reopen', '--id', s(p.task_id)]);
+    case 'archive_task': return cli(['task-archive', '--id', s(p.task_id)]);
+    case 'unarchive_task': return cli(['task-unarchive', '--id', s(p.task_id)]);
     case 'update_task': return cli(['task-update', '--id', s(p.id), ...opt('--title', p.title), ...opt('--spec', p.spec_md), ...opt('--verify', p.verify_cmd), ...opt('--acceptance', (p.acceptance || []).join('|')), ...opt('--role', p.role_id)]);
     case 'delete_task': return cli(['task-delete', '--id', s(p.task_id)]);
     case 'backup_db': return cli(['backup-db']);
@@ -465,6 +467,35 @@ try {
     if (inCancel2) throw new Error('移回待办后仍在已取消列');
     await shot('03-board-reopened');
     report.push('已取消任务移回待办 ✓');
+    // 已归档泳道：取消 → 归档 → 卡片进「已归档」列 → 取消归档回到原列
+    if (!(await page.locator('.col-archived').count())) throw new Error('看板缺少「已归档」泳道');
+    if (!/已归档/.test(await page.locator('.col-archived .col-head').innerText())) throw new Error('「已归档」泳道标题不对');
+    cli(['cancel', '--id', cancelId]);
+    await gotoPage('board');
+    await waitText('已取消');
+    await page.waitForTimeout(600);
+    const archBtn = page.locator(`.col-cancelled .tcard[data-id="${cancelId}"] [data-act="archive-task"]`);
+    if (!(await archBtn.count())) throw new Error('已取消的任务没有「归档」按钮');
+    await archBtn.click();
+    await page.waitForTimeout(900);
+    const afterArch = cli(['task', '--id', cancelId]);
+    if (!afterArch.task?.archived_at) throw new Error('归档没生效');
+    if (!(await page.locator(`.col-archived .tcard[data-id="${cancelId}"]`).count())) throw new Error('归档后卡片没进「已归档」泳道');
+    if (await page.locator(`.col-cancelled .tcard[data-id="${cancelId}"]`).count()) throw new Error('归档后卡片仍在「已取消」泳道');
+    await shot('03-board-archived');
+    report.push('已归档泳道 ✓');
+    const unarchBtn = page.locator(`.col-archived .tcard[data-id="${cancelId}"] [data-act="unarchive-task"]`);
+    if (!(await unarchBtn.count())) throw new Error('已归档卡片没有「取消归档」按钮');
+    await unarchBtn.click();
+    await page.waitForTimeout(900);
+    const afterUnarch = cli(['task', '--id', cancelId]);
+    if (afterUnarch.task?.archived_at) throw new Error('取消归档没生效');
+    if (!(await page.locator(`.col-cancelled .tcard[data-id="${cancelId}"]`).count())) throw new Error('取消归档后卡片没回到「已取消」泳道');
+    report.push('取消归档 ✓');
+    // 复原：移回待办，不影响后续步骤
+    cli(['reopen', '--id', cancelId]);
+    await gotoPage('board');
+    await page.waitForTimeout(500);
     // 看板搜索框：按简报关键字筛卡，标题/简报里命中的才留
     const searchEl = page.locator('#boardSearch');
     if (!(await searchEl.count())) throw new Error('看板缺少搜索框');
