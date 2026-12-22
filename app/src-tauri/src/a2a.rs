@@ -172,8 +172,19 @@ fn handle(mut s: TcpStream, db: &Arc<Mutex<Connection>>, token: &str) -> std::io
                 return Ok(());
             }
         };
+        let peer_name = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("x-agent-name") {
+                    Some(v.trim().chars().take(60).collect::<String>())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "外部 agent".to_string());
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
-        match create_task_from_a2a(&c, &p) {
+        match create_task_from_a2a(&c, &p, &peer_name) {
             Ok(id) => respond(s, "201 Created", &json!({"id": id}).to_string()),
             Err(e) => respond(s, "400 Bad Request", &json!({"error": e}).to_string()),
         }
@@ -236,7 +247,7 @@ fn handle(mut s: TcpStream, db: &Arc<Mutex<Connection>>, token: &str) -> std::io
     Ok(())
 }
 
-fn create_task_from_a2a(c: &Connection, p: &Value) -> Result<String, String> {
+fn create_task_from_a2a(c: &Connection, p: &Value, peer_name: &str) -> Result<String, String> {
     let title = p
         .get("title")
         .and_then(|v| v.as_str())
@@ -318,7 +329,11 @@ fn create_task_from_a2a(c: &Connection, p: &Value) -> Result<String, String> {
         "a2a",
         "create_task",
         &id,
-        json!({"title": title, "project_id": project_id}),
+        json!({"title": title, "project_id": project_id, "peer": peer_name}),
+    );
+    let _ = c.execute(
+        "INSERT INTO a2a_messages(id,direction,peer_id,peer_name,task_id,kind,payload_json,created_at) VALUES(?,'in','',?,?,'task.create',?,?)",
+        params![db::new_id("amsg"), peer_name, id, p.to_string(), db::now()],
     );
     Ok(id)
 }
@@ -333,9 +348,9 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, created_at INTEGER, deleted_at INTEGER); INSERT INTO projects(id,name,created_at) VALUES('p1','P',1);").unwrap();
         c.execute_batch("CREATE TABLE tasks(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT, status TEXT, role_id TEXT, spec_md TEXT, acceptance_json TEXT, verify_cmd TEXT, sort INTEGER, created_at INTEGER, updated_at INTEGER, deleted_at INTEGER, block_reason TEXT);").unwrap();
-        c.execute_batch("CREATE TABLE task_events(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, run_id TEXT, kind TEXT, actor TEXT, payload_json TEXT, at INTEGER); CREATE TABLE audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, action TEXT, target TEXT, detail_json TEXT);").unwrap();
-        assert!(create_task_from_a2a(&c, &json!({})).is_err());
-        let id = create_task_from_a2a(&c, &json!({"title": "来自 A2A"})).unwrap();
+        c.execute_batch("CREATE TABLE task_events(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, run_id TEXT, kind TEXT, actor TEXT, payload_json TEXT, at INTEGER); CREATE TABLE audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, action TEXT, target TEXT, detail_json TEXT); CREATE TABLE a2a_messages(id TEXT PRIMARY KEY, direction TEXT, peer_id TEXT, peer_name TEXT, task_id TEXT, kind TEXT, payload_json TEXT, created_at INTEGER);").unwrap();
+        assert!(create_task_from_a2a(&c, &json!({}), "test").is_err());
+        let id = create_task_from_a2a(&c, &json!({"title": "来自 A2A"}), "test").unwrap();
         assert!(id.starts_with("tsk_"));
         let (t, s): (String, String) = c
             .query_row(
@@ -346,4 +361,42 @@ mod tests {
             .unwrap();
         assert_eq!((t.as_str(), s.as_str()), ("来自 A2A", "todo"));
     }
+}
+
+/// 出站 A2A 调用（curl，零依赖）：method = GET/POST
+pub fn http_json(
+    method: &str,
+    url: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    let mut args: Vec<String> = vec![
+        "-s".into(),
+        "-m".into(),
+        "20".into(),
+        "-X".into(),
+        method.into(),
+        url.into(),
+        "-H".into(),
+        format!("Authorization: Bearer {token}"),
+        "-H".into(),
+        "X-Agent-Name: FlowLens Codex".into(),
+    ];
+    if let Some(b) = body {
+        args.push("-H".into());
+        args.push("Content-Type: application/json".into());
+        args.push("-d".into());
+        args.push(b.to_string());
+    }
+    let out = std::process::Command::new("curl")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("curl 调用失败: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    serde_json::from_str(&text).map_err(|_| {
+        format!(
+            "对端返回不是 JSON（{}）",
+            text.chars().take(120).collect::<String>()
+        )
+    })
 }

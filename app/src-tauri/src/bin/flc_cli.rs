@@ -441,6 +441,22 @@ fn main() {
         "runs" => Ok(eng.runs(30)),
         "settings" => Ok(eng.settings_info()),
         "check-update" => Ok(eng.check_update()),
+        "a2a-peers" => Ok(eng.a2a_peers()),
+        "a2a-peer-save" => {
+            let payload = json!({
+                "id": arg(&args, "--id").unwrap_or_default(),
+                "name": arg(&args, "--name").unwrap_or_default(),
+                "url": arg(&args, "--url").unwrap_or_default(),
+                "token": arg(&args, "--token").unwrap_or_default(),
+            });
+            eng.a2a_peer_save(&payload)
+        }
+        "a2a-peer-delete" => Ok(eng.a2a_peer_delete(&arg(&args, "--id").unwrap_or_default())),
+        "a2a-delegate" => eng.a2a_delegate(
+            &arg(&args, "--id").unwrap_or_default(),
+            &arg(&args, "--peer-id").unwrap_or_default(),
+        ),
+        "a2a-sync" => eng.a2a_sync(&arg(&args, "--id").unwrap_or_default()),
         "a2a-serve" => {
             flowlens_codex_lib::a2a::sync(eng.db.clone());
             match flowlens_codex_lib::a2a::listening_port() {

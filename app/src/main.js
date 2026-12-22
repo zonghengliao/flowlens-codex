@@ -58,6 +58,7 @@ const S = {
   tasks: [], approvals: [], memories: [], activity: [], runs: [], perf: null, evalReport: null,
   memFilter: 'candidate', memQ: '', boardQ: '', boardRole: '',
   drawerId: null, drawerTab: 'overview', detail: null,
+  peers: [],
   activeDetail: null, live: { runId: null, text: '' },
   modal: null, loading: false, tickBusy: false,
   chat: { convs: [], convId: null, msgs: [], busy: false, draft: '', created: {} },
@@ -126,6 +127,7 @@ async function refreshPageData() {
   if (S.page === 'overview') S.activity = await inv('recent_activity', { limit: 100 });
   if (S.page === 'settings' && S.projectId) { try { S.schedules = await inv('list_schedules', { project_id: S.projectId }); } catch { S.schedules = S.schedules || []; } }
   if (S.page === 'settings') { try { S.lastRestore = await inv('restore_status'); } catch { S.lastRestore = null; } }
+  try { S.peers = (await inv('a2a_peers')).peers || []; } catch { S.peers = S.peers || []; }
   if (S.projectId) {
     try { S.alertsData = await inv('alerts', { project_id: S.projectId }); } catch { S.alertsData = S.alertsData || { alerts: [] }; }
     try { S.milestones = await inv('list_milestones', { project_id: S.projectId }); } catch { S.milestones = S.milestones || []; }
@@ -1001,12 +1003,13 @@ function renderDrawer() {
   const t = d.task;
   const evTotal = d.events_total ?? d.events.length;
   const evLabel = evTotal > d.events.length ? `事件 ${d.events.length}/${evTotal}` : `事件 ${evTotal}`;
-  const tabs = [['overview', '概览'], ['runs', `运行 ${d.runs.length}`], ['events', evLabel], ['handoff', `交接包 ${d.handoffs.length}`], ['approvals', `审批 ${d.approvals.length}`]];
+  const tabs = [['overview', '概览'], ['runs', `运行 ${d.runs.length}`], ['events', evLabel], ['handoff', `交接包 ${d.handoffs.length}`], ['approvals', `审批 ${d.approvals.length}`], ['a2a', `协作${d.delegation ? ' ●' : ''}`]];
   let body = '';
   if (S.drawerTab === 'overview') body = drawerOverview(d);
   else if (S.drawerTab === 'runs') body = drawerRuns(d);
   else if (S.drawerTab === 'events') body = drawerEvents(d);
   else if (S.drawerTab === 'handoff') body = drawerHandoffs(d);
+  else if (S.drawerTab === 'a2a') body = drawerA2a(d);
   else body = drawerApprovals(d);
 
   const st = t.status;
@@ -1080,6 +1083,33 @@ function drawerEvents(d) {
     ? `<div class="ev-more"><span>已显示最新 ${d.events.length} 条，共 ${total} 条</span><button class="btn sm" data-act="events-more" data-id="${esc(d.task.id)}" ${S.eventsLoading ? 'disabled' : ''}>${S.eventsLoading ? '加载中…' : '加载更早的 300 条'}</button></div>`
     : '';
   return evs.map((e) => `<div class="ev"><span class="ek">${esc(e.kind)}</span><span class="eb">${esc(describeEvent(e.kind, e.payload))}<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-top:2px">${esc(e.actor)} · ${esc(clockTime(e.at))}</div></span></div>`).join('') + more;
+}
+
+function drawerA2a(d) {
+  const t = d.task;
+  const dg = d.delegation;
+  const peers = S.peers || [];
+  const peerOpts = peers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  const opts = dg ? [`<option value="">重新选择伙伴…</option>`, peerOpts].join('') : peerOpts;
+  const delegBox = dg
+    ? `<div class="box"><div class="kv-row"><b>委派给</b><span>${esc(dg.peer_name || dg.peer_id)}（${esc(dg.peer_url || '')}）</span></div>
+        <div class="kv-row"><b>对端任务</b><span class="mono">${esc(dg.remote_task_id)}</span></div>
+        <div class="kv-row"><b>对端状态</b><span class="chip ${dg.remote_status === 'done' ? 'lime' : dg.remote_status === 'blocked' ? 'red' : ''}">${esc(dg.remote_status || '—')}</span></div>
+        <div class="set-foot" style="margin-top:10px"><button type="button" class="btn sm" data-act="sync-delegate" data-id="${esc(t.id)}">同步对端状态</button></div></div>`
+    : `<div class="empty">这个任务还没有对外委派。选一个协作伙伴，把任务派给对方团队的 agent；委派不会改变本任务状态，对端进展可随时同步回来。</div>`;
+  const msgs = (d.a2a_messages || []);
+  return `
+    <div class="sect"><h4>对外委派（A2A）</h4>${delegBox}
+      <div class="set-grid" style="margin-top:12px">
+        <div class="field"><label>协作伙伴 <span class="hint">在设置 → 协作伙伴 里管理</span></label>
+          <select class="inp" id="delegatePeer">${opts || '<option value="">（还没有协作伙伴）</option>'}</select></div>
+      </div>
+      <div class="set-foot" style="margin-top:8px"><button type="button" class="btn primary sm" data-act="delegate-task" data-id="${esc(t.id)}" ${(!peers.length || t.status === 'running') ? 'disabled' : ''}>委派给外部 agent</button>
+      ${t.status === 'running' ? '<span class="hint">任务正在本地运行，不能委派</span>' : ''}</div>
+    </div>
+    <div class="sect"><h4>协作消息 ${msgs.length ? `(${msgs.length})` : ''}</h4>
+      ${msgs.length ? msgs.map((m) => `<div class="box" style="margin-bottom:8px;font-size:12.5px"><div class="kv-row"><b>${m.direction === 'in' ? '收到' : '发出'} · ${esc(m.kind)}</b><span>${esc(m.peer_name || '外部 agent')} · ${esc(clockTime(m.created_at))}</span></div>${m.payload?.title ? `<div style="color:var(--fg-2);margin-top:4px">${esc(m.payload.title)}</div>` : ''}</div>`).join('') : '<div class="empty">暂无协作消息</div>'}
+    </div>`;
 }
 
 function drawerHandoffs(d) {
@@ -1531,6 +1561,47 @@ async function act(name, el, ev) {
         renderMain();
         toast(on === '1' ? '已开启语义召回（本地 embedding）' : '已关闭语义召回，仅用关键词检索', 'ok');
       } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'peer-save': {
+      try {
+        const r = await inv('a2a_peer_save', { payload: { name: g('peer_name') || '', url: g('peer_url') || '', token: g('peer_token') || '' } });
+        S.peers = (await inv('a2a_peers')).peers || [];
+        if (S.settings) S.settings = await inv('settings_info');
+        renderMain();
+        toast('已添加协作伙伴 ' + (g('peer_name') || r.id), 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'peer-del': {
+      try {
+        await inv('a2a_peer_delete', { id });
+        S.peers = (await inv('a2a_peers')).peers || [];
+        renderMain();
+        toast('已删除协作伙伴', 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'delegate-task': {
+      const peer_id = (g('delegatePeer') || '').trim();
+      if (!peer_id) { toast('先选一个协作伙伴', 'err'); break; }
+      el.disabled = true;
+      try {
+        await inv('a2a_delegate', { task_id: id, peer_id });
+        S.detail = await inv('task_detail', { task_id: id });
+        renderDrawer();
+        toast('已委派给外部 agent', 'ok');
+      } catch (e) { toast(String(e), 'err'); renderDrawer(); }
+      break;
+    }
+    case 'sync-delegate': {
+      el.disabled = true;
+      try {
+        await inv('a2a_sync', { task_id: id });
+        S.detail = await inv('task_detail', { task_id: id });
+        renderDrawer();
+        toast('已同步对端状态', 'ok');
+      } catch (e) { toast(String(e), 'err'); renderDrawer(); }
       break;
     }
     case 'toggle-a2a': {
@@ -2190,6 +2261,18 @@ function renderSettings() {
         <div class="field"><label>端口</label><input id="a2a_port" type="number" value="${esc(st.a2a_port || 8791)}"></div>
         <div class="field"><label>Token <span class="hint">留空表示不修改</span></label><input id="a2a_token" type="password" placeholder="${st.a2a_token_set ? '已配置，留空不改' : '设置一个 token'}"></div>
         <div class="set-foot"><button type="button" class="btn" data-act="save-a2a">保存 A2A 设置</button><span class="grow"></span><button type="button" class="btn ${st.a2a_enabled ? '' : 'primary'}" data-act="toggle-a2a" data-on="${st.a2a_enabled ? '1' : '0'}">${st.a2a_enabled ? '关闭 A2A' : '开启 A2A'}</button></div>
+      </div>
+
+      <div class="set-card">
+        <h3>协作伙伴（A2A 出站）</h3>
+        <div class="set-desc">把任务委派给另一个团队/实例的 FlowLens Codex（对方需先开启 A2A 入口并提供地址和 token）。token 只保存在本机数据库，界面不回显。仅允许本机回环或 https 地址。</div>
+        ${(S.peers || []).length ? `<div class="bk-list" style="margin-top:10px">${S.peers.map((p) => `<div class="bk-row"><span class="grow"><b>${esc(p.name)}</b> <span class="mono" style="color:var(--fg-2)">${esc(p.url)}</span> ${p.token_set ? '' : '<span class="chip red">缺 token</span>'}</span><button type="button" class="btn sm ghost danger-text" data-act="peer-del" data-id="${esc(p.id)}">删除</button></div>`).join('')}</div>` : '<div class="hint" style="margin-top:8px">还没有协作伙伴。</div>'}
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>名称</label><input class="inp" id="peer_name" placeholder="例如：测试团队"></div>
+          <div class="field"><label>地址 <span class="hint">http://127.0.0.1:端口 或 https://…</span></label><input class="inp mono" id="peer_url" placeholder="http://127.0.0.1:8792"></div>
+          <div class="field"><label>Token</label><input class="inp mono" id="peer_token" type="password" placeholder="对方 A2A token"></div>
+        </div>
+        <div class="set-foot" style="margin-top:8px"><button type="button" class="btn" data-act="peer-save">添加协作伙伴</button></div>
       </div>
 
       <div class="set-card">

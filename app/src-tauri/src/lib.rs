@@ -439,6 +439,31 @@ fn check_update(state: State<Engine>) -> Value {
 }
 
 #[tauri::command]
+fn a2a_peers(state: State<Engine>) -> Value {
+    state.a2a_peers()
+}
+
+#[tauri::command]
+fn a2a_peer_save(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.a2a_peer_save(&payload)
+}
+
+#[tauri::command]
+fn a2a_peer_delete(state: State<Engine>, id: String) -> Value {
+    state.a2a_peer_delete(&id)
+}
+
+#[tauri::command]
+fn a2a_delegate(state: State<Engine>, task_id: String, peer_id: String) -> Result<Value, String> {
+    state.a2a_delegate(&task_id, &peer_id)
+}
+
+#[tauri::command]
+fn a2a_sync(state: State<Engine>, task_id: String) -> Result<Value, String> {
+    state.a2a_sync(&task_id)
+}
+
+#[tauri::command]
 fn set_autostart(state: State<Engine>, on: bool) -> Result<Value, String> {
     state.set_autostart(on)
 }
@@ -650,6 +675,11 @@ pub fn run() {
             audit_log,
             settings_info,
             check_update,
+            a2a_peers,
+            a2a_peer_save,
+            a2a_peer_delete,
+            a2a_delegate,
+            a2a_sync,
             set_autostart,
             update_settings,
             open_path,

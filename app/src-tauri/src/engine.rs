@@ -4677,6 +4677,217 @@ impl Engine {
         json!({"merged": merged})
     }
 
+    // ---------- G 阶段：A2A 双向协作（协作伙伴 / 委派 / 同步） ----------
+
+    pub fn a2a_peers(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut out: Vec<Value> = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT id,name,url,CASE WHEN LENGTH(COALESCE(token,''))>0 THEN 1 ELSE 0 END,created_at FROM a2a_peers ORDER BY created_at ASC") {
+            if let Ok(rows) = st.query_map([], |r| Ok(json!({"id": db::row_str(r,0), "name": db::row_str(r,1), "url": db::row_str(r,2), "token_set": r.get::<_, i64>(3).unwrap_or(0) == 1, "created_at": r.get::<_, i64>(4).unwrap_or(0)}))) {
+                for x in rows.flatten() { out.push(x); }
+            }
+        }
+        json!({"peers": out})
+    }
+
+    pub fn a2a_peer_save(&self, p: &Value) -> Result<Value, String> {
+        let name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let url = p
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if name.is_empty() {
+            return Err("伙伴名称不能为空".into());
+        }
+        if !(url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("https://"))
+        {
+            return Err(
+                "协作地址只允许本机回环（http://127.0.0.1 或 localhost）或 https://".into(),
+            );
+        }
+        let token = p
+            .get("token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let id_in = p
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let c = self.db.lock().unwrap();
+        let id = if id_in.is_empty() {
+            let id = db::new_id("peer");
+            if token.is_empty() {
+                return Err("新建协作伙伴必须填 token".into());
+            }
+            c.execute(
+                "INSERT INTO a2a_peers(id,name,url,token,created_at) VALUES(?,?,?,?,?)",
+                params![id, name, url, token, db::now()],
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        } else {
+            let cur: Option<String> = c
+                .query_row(
+                    "SELECT token FROM a2a_peers WHERE id=?",
+                    params![id_in],
+                    |r| r.get(0),
+                )
+                .ok();
+            if cur.is_none() {
+                return Err("协作伙伴不存在".into());
+            }
+            let tok = if token.is_empty() {
+                cur.unwrap_or_default()
+            } else {
+                token
+            };
+            c.execute(
+                "UPDATE a2a_peers SET name=?,url=?,token=? WHERE id=?",
+                params![name, url, tok, id_in],
+            )
+            .map_err(|e| e.to_string())?;
+            id_in
+        };
+        db::audit(
+            &c,
+            "me",
+            "a2a_peer_save",
+            &id,
+            json!({"name": name, "url": url}),
+        );
+        Ok(json!({"id": id}))
+    }
+
+    pub fn a2a_peer_delete(&self, id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let _ = c.execute("DELETE FROM a2a_peers WHERE id=?", params![id]);
+        db::audit(&c, "me", "a2a_peer_delete", id, json!({}));
+        json!({"ok": true})
+    }
+
+    pub fn a2a_delegate(&self, task_id: &str, peer_id: &str) -> Result<Value, String> {
+        let (title, spec, verify, status, url, token) = {
+            let c = self.db.lock().unwrap();
+            let t = c.query_row(
+                "SELECT title, COALESCE(spec_md,''), COALESCE(verify_cmd,''), status FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2), db::row_str(r,3))),
+            ).map_err(|_| "任务不存在".to_string())?;
+            if t.3 == "running" {
+                return Err("任务正在本地运行，先中断再委派".into());
+            }
+            let peer = c
+                .query_row(
+                    "SELECT url, token FROM a2a_peers WHERE id=?",
+                    params![peer_id],
+                    |r| Ok((db::row_str(r, 0), db::row_str(r, 1))),
+                )
+                .map_err(|_| "协作伙伴不存在".to_string())?;
+            (t.0, t.1, t.2, t.3, peer.0, peer.1)
+        };
+        let _ = status;
+        let payload = json!({"title": title, "spec_md": spec, "verify_cmd": verify});
+        let resp = crate::a2a::http_json("POST", &format!("{url}/tasks"), &token, Some(&payload))?;
+        let remote_id = resp
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if remote_id.is_empty() {
+            return Err(format!("对端未返回任务 id: {resp}"));
+        }
+        {
+            let c = self.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO task_delegations(task_id,peer_id,remote_task_id,remote_status,remote_json,created_at,updated_at) VALUES(?,?,?,'submitted',?,?,?) ON CONFLICT(task_id) DO UPDATE SET peer_id=excluded.peer_id, remote_task_id=excluded.remote_task_id, remote_status='submitted', remote_json=excluded.remote_json, updated_at=excluded.updated_at",
+                params![task_id, peer_id, remote_id, resp.to_string(), db::now(), db::now()],
+            ).map_err(|e| e.to_string())?;
+            let peer_name: String = c
+                .query_row(
+                    "SELECT name FROM a2a_peers WHERE id=?",
+                    params![peer_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            c.execute("INSERT INTO a2a_messages(id,direction,peer_id,peer_name,task_id,kind,payload_json,created_at) VALUES(?,'out',?,?,?,'task.delegate',?,?)", params![db::new_id("amsg"), peer_id, peer_name, task_id, json!({"title": title, "remote_task_id": remote_id}).to_string(), db::now()]).ok();
+            db::event(
+                &c,
+                Some(task_id),
+                None,
+                "a2a_delegate",
+                "me",
+                json!({"peer": peer_name, "remote_task_id": remote_id}),
+            );
+            db::audit(
+                &c,
+                "me",
+                "a2a_delegate",
+                task_id,
+                json!({"peer": peer_name, "remote_task_id": remote_id}),
+            );
+        }
+        self.a2a_task_info(task_id)
+    }
+
+    pub fn a2a_sync(&self, task_id: &str) -> Result<Value, String> {
+        let (remote_id, url, token) = {
+            let c = self.db.lock().unwrap();
+            c.query_row(
+                "SELECT d.remote_task_id, p.url, p.token FROM task_delegations d JOIN a2a_peers p ON p.id=d.peer_id WHERE d.task_id=?",
+                params![task_id],
+                |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2))),
+            ).map_err(|_| "该任务还没有对外委派记录".to_string())?
+        };
+        let resp = crate::a2a::http_json("GET", &format!("{url}/tasks/{remote_id}"), &token, None)?;
+        let rstatus = resp
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        {
+            let c = self.db.lock().unwrap();
+            c.execute("UPDATE task_delegations SET remote_status=?, remote_json=?, updated_at=? WHERE task_id=?", params![rstatus, resp.to_string(), db::now(), task_id]).map_err(|e| e.to_string())?;
+            db::event(
+                &c,
+                Some(task_id),
+                None,
+                "a2a_sync",
+                "me",
+                json!({"remote_task_id": remote_id, "remote_status": rstatus}),
+            );
+        }
+        self.a2a_task_info(task_id)
+    }
+
+    pub fn a2a_task_info(&self, task_id: &str) -> Result<Value, String> {
+        let c = self.db.lock().unwrap();
+        let delegation: Option<Value> = c.query_row(
+            "SELECT d.peer_id, p.name, p.url, d.remote_task_id, d.remote_status, d.remote_json, d.updated_at FROM task_delegations d LEFT JOIN a2a_peers p ON p.id=d.peer_id WHERE d.task_id=?",
+            params![task_id],
+            |r| Ok(json!({"peer_id": db::row_str(r,0), "peer_name": db::row_str(r,1), "peer_url": db::row_str(r,2), "remote_task_id": db::row_str(r,3), "remote_status": db::row_str(r,4), "remote": db::row_json(r,5, json!({})), "updated_at": r.get::<_, i64>(6).unwrap_or(0)})),
+        ).ok();
+        let mut messages: Vec<Value> = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT id,direction,peer_name,kind,payload_json,created_at FROM a2a_messages WHERE task_id=? ORDER BY created_at DESC LIMIT 30") {
+            if let Ok(rows) = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "direction": db::row_str(r,1), "peer_name": db::row_str(r,2), "kind": db::row_str(r,3), "payload": db::row_json(r,4, json!({})), "created_at": r.get::<_, i64>(5).unwrap_or(0)}))) {
+                for x in rows.flatten() { messages.push(x); }
+            }
+        }
+        Ok(json!({"delegation": delegation, "messages": messages}))
+    }
+
     pub fn task_detail(&self, task_id: &str) -> Result<Value, String> {
         let c = self.db.lock().unwrap();
         let task: Value = c
@@ -4738,8 +4949,24 @@ impl Engine {
             let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2)}))).map_err(|e| e.to_string())?;
             it.flatten().collect()
         };
+        let delegation: Option<Value> = c
+            .query_row(
+                "SELECT d.peer_id, p.name, p.url, d.remote_task_id, d.remote_status, d.remote_json, d.updated_at FROM task_delegations d LEFT JOIN a2a_peers p ON p.id=d.peer_id WHERE d.task_id=?",
+                params![task_id],
+                |r| Ok(json!({"peer_id": db::row_str(r,0), "peer_name": db::row_str(r,1), "peer_url": db::row_str(r,2), "remote_task_id": db::row_str(r,3), "remote_status": db::row_str(r,4), "remote": db::row_json(r,5, json!({})), "updated_at": r.get::<_, i64>(6).unwrap_or(0)})),
+            )
+            .ok();
+        let a2a_messages: Vec<Value> = {
+            let mut out = Vec::new();
+            if let Ok(mut st) = c.prepare("SELECT id,direction,peer_name,kind,payload_json,created_at FROM a2a_messages WHERE task_id=? ORDER BY created_at DESC LIMIT 30") {
+                if let Ok(rows) = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "direction": db::row_str(r,1), "peer_name": db::row_str(r,2), "kind": db::row_str(r,3), "payload": db::row_json(r,4, json!({})), "created_at": r.get::<_, i64>(5).unwrap_or(0)}))) {
+                    for x in rows.flatten() { out.push(x); }
+                }
+            }
+            out
+        };
         Ok(
-            json!({"task": task, "runs": runs, "events": events, "events_total": events_total, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children, "artifacts": artifacts, "dependencies": dependencies, "dependents": dependents}),
+            json!({"task": task, "runs": runs, "events": events, "events_total": events_total, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children, "artifacts": artifacts, "dependencies": dependencies, "dependents": dependents, "delegation": delegation, "a2a_messages": a2a_messages}),
         )
     }
 
