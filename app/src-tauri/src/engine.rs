@@ -415,6 +415,7 @@ impl Engine {
             app,
         };
         let _ = crate::board::sync(eng.db.clone());
+        let _ = crate::a2a::sync(eng.db.clone());
         Ok(eng)
     }
 
@@ -4173,7 +4174,128 @@ impl Engine {
                 for x in rows.flatten() { projects.push(x); }
             }
         }
+        drop(c);
+        if let Ok(extra) = self.semantic_memories(q, &memories) {
+            for m in extra {
+                memories.push(m);
+            }
+        }
         json!({"q": q, "tasks": tasks, "memories": memories, "projects": projects})
+    }
+
+    /// B2：可选的本地 embedding 语义召回（默认关；embedding_enabled=1 才走，失败静默退回 FTS）
+    fn semantic_memories(&self, q: &str, existing: &[Value]) -> Result<Vec<Value>, String> {
+        let (enabled, url, model, rows) = {
+            let c = self.db.lock().unwrap();
+            let en = get_setting_raw(&c, "embedding_enabled").as_deref() == Some("1");
+            let url = get_setting_raw(&c, "embedding_url")
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+            let model = get_setting_raw(&c, "embedding_model")
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "qwen3-embedding:0.6b-4k".to_string());
+            if !en {
+                return Ok(Vec::new());
+            }
+            let rows: Vec<(String, String, String, String, String, Option<String>)> = c
+                .prepare("SELECT m.id, m.title, m.content, m.kind, m.status, m.scope_id FROM memories m WHERE m.status IN ('active','candidate') ORDER BY m.updated_at DESC LIMIT 300")
+                .and_then(|mut st| {
+                    st.query_map([], |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2), db::row_str(r,3), db::row_str(r,4), r.get::<_, Option<String>>(5).ok().flatten())))
+                        .map(|it| it.filter_map(|x| x.ok()).collect())
+                })
+                .unwrap_or_default();
+            (en, url, model, rows)
+        };
+        let _ = enabled;
+        let qv = embed_text(&url, &model, q)?;
+        let mut scored: Vec<(f32, Value)> = Vec::new();
+        for (id, title, content, kind, status, scope) in rows {
+            if existing
+                .iter()
+                .any(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            {
+                continue;
+            }
+            let cached: Option<Vec<f32>> = {
+                let c = self.db.lock().unwrap();
+                c.query_row(
+                    "SELECT vec FROM memory_vectors WHERE memory_id=?",
+                    params![id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .ok()
+                .map(|b| blob_to_vec(&b))
+            };
+            let vec = match cached {
+                Some(v) if v.len() == qv.len() => v,
+                _ => {
+                    let text = format!(
+                        "{title}
+{}",
+                        content.chars().take(1200).collect::<String>()
+                    );
+                    let v = match embed_text(&url, &model, &text) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let c = self.db.lock().unwrap();
+                    let _ = c.execute(
+                        "INSERT INTO memory_vectors(memory_id,dim,vec,updated_at) VALUES(?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET dim=excluded.dim, vec=excluded.vec, updated_at=excluded.updated_at",
+                        params![id, v.len() as i64, vec_to_blob(&v), now_sec()],
+                    );
+                    v
+                }
+            };
+            if vec.len() != qv.len() {
+                continue;
+            }
+            let sc = cosine(&qv, &vec);
+            if sc >= 0.35 {
+                scored.push((sc, json!({"id": id, "title": title, "content": content.chars().take(240).collect::<String>(), "kind": kind, "status": status, "scope_id": scope, "via": "semantic", "score": (sc * 1000.0).round() / 1000.0})));
+            }
+        }
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(6);
+        Ok(scored.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// B2：预计算/刷新全部记忆向量（设置页或 CLI 手动触发）
+    pub fn reindex_embeddings(&self) -> Value {
+        let (url, model, rows) = {
+            let c = self.db.lock().unwrap();
+            let url = get_setting_raw(&c, "embedding_url")
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+            let model = get_setting_raw(&c, "embedding_model")
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "qwen3-embedding:0.6b-4k".to_string());
+            let rows: Vec<(String, String, String)> = c
+                .prepare("SELECT id, title, content FROM memories WHERE status IN ('active','candidate') ORDER BY updated_at DESC LIMIT 500")
+                .and_then(|mut st| st.query_map([], |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2)))).map(|it| it.filter_map(|x| x.ok()).collect()))
+                .unwrap_or_default();
+            (url, model, rows)
+        };
+        let mut ok = 0i64;
+        let mut errs = Vec::new();
+        for (id, title, content) in rows {
+            let text = format!(
+                "{title}
+{}",
+                content.chars().take(1200).collect::<String>()
+            );
+            match embed_text(&url, &model, &text) {
+                Ok(v) => {
+                    let c = self.db.lock().unwrap();
+                    let _ = c.execute(
+                        "INSERT INTO memory_vectors(memory_id,dim,vec,updated_at) VALUES(?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET dim=excluded.dim, vec=excluded.vec, updated_at=excluded.updated_at",
+                        params![id, v.len() as i64, vec_to_blob(&v), now_sec()],
+                    );
+                    ok += 1;
+                }
+                Err(e) => errs.push(format!("{id}: {e}")),
+            }
+        }
+        json!({"embedded": ok, "errors": errs})
     }
 
     /// B3：扫描项目仓库，生成项目规约与初始记忆候选（规则抽取，不调模型）
@@ -6293,7 +6415,26 @@ impl Engine {
             .as_ref()
             .and_then(|p| p.parent().map(|x| x.to_path_buf()));
         let ver = codex_version_for(&codex_bin);
+        let (emb_enabled, emb_url, emb_model) = {
+            let c = self.db.lock().unwrap();
+            (
+                get_setting_raw(&c, "embedding_enabled").as_deref() == Some("1"),
+                get_setting_raw(&c, "embedding_url")
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| "http://127.0.0.1:11434".to_string()),
+                get_setting_raw(&c, "embedding_model")
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| "qwen3-embedding:0.6b-4k".to_string()),
+            )
+        };
         json!({
+            "embedding_enabled": emb_enabled,
+            "embedding_url": emb_url,
+            "embedding_model": emb_model,
+            "a2a_enabled": get_setting_raw(&self.db.lock().unwrap(), "a2a_enabled").as_deref() == Some("1"),
+            "a2a_port": get_setting_raw(&self.db.lock().unwrap(), "a2a_port").and_then(|v| v.trim().parse::<u16>().ok()).unwrap_or(8791),
+            "a2a_port_listening": crate::a2a::listening_port(),
+            "a2a_token_set": get_setting_raw(&self.db.lock().unwrap(), "a2a_token").map(|v| !v.trim().is_empty()).unwrap_or(false),
             "data_dir": data_dir.to_string_lossy(),
             "data_dir_source": db::data_dir_source(),
             "data_dir_setting": data_dir_setting,
@@ -6379,6 +6520,12 @@ impl Engine {
                 "readonly_board",
                 "readonly_port",
                 "readonly_token",
+                "embedding_enabled",
+                "embedding_url",
+                "embedding_model",
+                "a2a_enabled",
+                "a2a_port",
+                "a2a_token",
             ] {
                 if let Some(v) = p.get(key).and_then(|x| x.as_str()) {
                     let t = v.trim();
@@ -6415,6 +6562,12 @@ impl Engine {
                 "settings",
                 json!({"keys": p}),
             );
+        }
+        if ["a2a_enabled", "a2a_port", "a2a_token"]
+            .iter()
+            .any(|k| p.get(*k).is_some())
+        {
+            crate::a2a::sync(self.db.clone());
         }
         let board_port = if ["readonly_board", "readonly_port", "readonly_token"]
             .iter()
@@ -7472,5 +7625,95 @@ mod semver_tests {
         assert!(!semver_gt("0.1.0", "0.1.0"));
         assert!(!semver_gt("", "0.1.0"));
         assert!(!semver_gt("0.1.0", "0.1"));
+    }
+}
+
+fn now_sec() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn embed_text(url: &str, model: &str, text: &str) -> Result<Vec<f32>, String> {
+    let body = json!({"model": model, "input": text});
+    let out = std::process::Command::new("curl")
+        .args([
+            "-s",
+            "-m",
+            "30",
+            "-X",
+            "POST",
+            &format!("{}/api/embed", url.trim_end_matches('/')),
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &body.to_string(),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let v: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("embed 返回无法解析: {e}"))?;
+    if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+        return Err(err.to_string());
+    }
+    let arr = v
+        .get("embeddings")
+        .and_then(|x| x.get(0))
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "embed 返回缺 embeddings".to_string())?;
+    Ok(arr
+        .iter()
+        .filter_map(|x| x.as_f64())
+        .map(|x| x as f32)
+        .collect())
+}
+
+fn vec_to_blob(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn blob_to_vec(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let (mut dot, mut na, mut nb) = (0f32, 0f32, 0f32);
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+#[cfg(test)]
+mod embedding_tests {
+    use super::{blob_to_vec, cosine, vec_to_blob};
+
+    #[test]
+    fn vec_roundtrip_and_cosine() {
+        let v = vec![1.0f32, 2.0, 3.0];
+        assert_eq!(blob_to_vec(&vec_to_blob(&v)), v);
+        assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
+        assert_eq!(cosine(&[1.0], &[1.0, 2.0]), 0.0);
+        assert_eq!(cosine(&req_zero(), &[1.0]), 0.0);
+    }
+    fn req_zero() -> [f32; 1] {
+        [0.0]
     }
 }

@@ -1,4 +1,5 @@
 // FlowLens Codex · Tauri 入口与 IPC 命令
+pub mod a2a;
 pub mod board;
 pub mod codex;
 pub mod db;

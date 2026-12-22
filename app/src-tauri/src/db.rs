@@ -326,7 +326,8 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         }
     }
     // B1：FTS5 全文索引（外部内容表 + 触发器保持同步；启动时重建一次保证一致）
-    let fts = "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, content, key, content='memories', content_rowid='rowid');
+    let fts = "CREATE TABLE IF NOT EXISTS memory_vectors(memory_id TEXT PRIMARY KEY, dim INTEGER, vec BLOB, updated_at INTEGER);
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, content, key, content='memories', content_rowid='rowid');
 CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid,title,content,key) VALUES(new.rowid,new.title,new.content,new.key); END;
 CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,title,content,key) VALUES('delete',old.rowid,old.title,old.content,old.key); END;
 CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,title,content,key) VALUES('delete',old.rowid,old.title,old.content,old.key); INSERT INTO memories_fts(rowid,title,content,key) VALUES(new.rowid,new.title,new.content,new.key); END;

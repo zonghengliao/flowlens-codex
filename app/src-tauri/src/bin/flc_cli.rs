@@ -441,6 +441,19 @@ fn main() {
         "runs" => Ok(eng.runs(30)),
         "settings" => Ok(eng.settings_info()),
         "check-update" => Ok(eng.check_update()),
+        "a2a-serve" => {
+            flowlens_codex_lib::a2a::sync(eng.db.clone());
+            match flowlens_codex_lib::a2a::listening_port() {
+                Some(p) => {
+                    eprintln!("A2A listening on 127.0.0.1:{p}");
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
+                None => Err("A2A 未启动：需要 a2a_enabled=1 且 a2a_token 非空、端口可用".to_string()),
+            }
+        }
+        "embed-reindex" => Ok(eng.reindex_embeddings()),
         "autostart" => {
             let on = arg(&args, "--on").unwrap_or_default();
             if on.is_empty() {

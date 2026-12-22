@@ -1523,6 +1523,39 @@ async function act(name, el, ev) {
       break;
     }
     case 'board-role': S.boardRole = el.dataset.role || ''; renderMain(); break;
+    case 'toggle-embedding': {
+      const on = el.dataset.on === '1' ? '0' : '1';
+      try {
+        await inv('update_settings', { embedding_enabled: on });
+        S.settings = await inv('settings_info');
+        renderMain();
+        toast(on === '1' ? '已开启语义召回（本地 embedding）' : '已关闭语义召回，仅用关键词检索', 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'toggle-a2a': {
+      const on = el.dataset.on === '1' ? '0' : '1';
+      if (on === '1' && !(S.settings && S.settings.a2a_token_set)) { toast('先在下面填一个 A2A token 并保存', 'err'); break; }
+      try {
+        await inv('update_settings', { a2a_enabled: on });
+        S.settings = await inv('settings_info');
+        renderMain();
+        toast(on === '1' ? 'A2A 入口已开启（127.0.0.1 回环）' : 'A2A 入口已关闭', 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'save-a2a': {
+      const payload = { a2a_port: g('a2a_port') || '8791' };
+      const tok = g('a2a_token');
+      if (tok) payload.a2a_token = tok;
+      try {
+        await inv('update_settings', payload);
+        S.settings = await inv('settings_info');
+        renderMain();
+        toast('A2A 设置已保存', 'ok');
+      } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
     case 'check-update': {
       try {
         const r = await inv('check_update');
@@ -2141,6 +2174,22 @@ function renderSettings() {
         <h3>版本更新</h3>
         <div class="set-desc">当前版本 v${esc(st.version)}。检查 GitHub Releases 是否有更新版本（只读查询，不自动下载）。</div>
         <div class="set-foot"><span class="grow"></span><button type="button" class="btn" data-act="check-update">检查更新</button></div>
+      </div>
+
+      <div class="set-card">
+        <h3>记忆语义召回（可选）</h3>
+        <div class="set-desc">开启后搜索记忆会额外走本地 embedding 模型（默认 http://127.0.0.1:11434，qwen3-embedding:0.6b-4k）做相似度召回，服务不可用时自动退回关键词检索。默认关闭。</div>
+        <div class="set-desc mono">${esc(st.embedding_enabled ? '已开启 · ' + st.embedding_model : '已关闭（仅关键词）')}</div>
+        <div class="set-foot"><span class="grow"></span><button type="button" class="btn ${st.embedding_enabled ? '' : 'primary'}" data-act="toggle-embedding" data-on="${st.embedding_enabled ? '1' : '0'}">${st.embedding_enabled ? '关闭语义召回' : '开启语义召回'}</button></div>
+      </div>
+
+      <div class="set-card">
+        <h3>A2A 协作入口（可选）</h3>
+        <div class="set-desc">开启后在本机回环（127.0.0.1）提供 A2A-lite 接口：外部 agent 凭 token 可提交任务、查询任务状态（POST /tasks、GET /tasks/{id}、GET /tasks、GET /.well-known/agent-card.json）。必须配置 token 才能开启，默认关闭。</div>
+        <div class="set-desc mono">${esc((st.a2a_enabled ? '已开启' : '已关闭') + ' · 端口 ' + (st.a2a_port || 8791) + (st.a2a_port_listening ? '（监听中）' : '') + (st.a2a_token_set ? ' · token 已配置' : ' · 未配置 token'))}</div>
+        <div class="field"><label>端口</label><input id="a2a_port" type="number" value="${esc(st.a2a_port || 8791)}"></div>
+        <div class="field"><label>Token <span class="hint">留空表示不修改</span></label><input id="a2a_token" type="password" placeholder="${st.a2a_token_set ? '已配置，留空不改' : '设置一个 token'}"></div>
+        <div class="set-foot"><button type="button" class="btn" data-act="save-a2a">保存 A2A 设置</button><span class="grow"></span><button type="button" class="btn ${st.a2a_enabled ? '' : 'primary'}" data-act="toggle-a2a" data-on="${st.a2a_enabled ? '1' : '0'}">${st.a2a_enabled ? '关闭 A2A' : '开启 A2A'}</button></div>
       </div>
 
       <div class="set-card">
