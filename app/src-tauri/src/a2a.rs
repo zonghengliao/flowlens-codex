@@ -237,6 +237,22 @@ fn handle(mut s: TcpStream, db: &Arc<Mutex<Connection>>, token: &str) -> std::io
                     )
                     .ok();
                 v["last_run_id"] = json!(last_run);
+                // I2：对端取任务时带上最近一次交接摘要，供调用方“采纳对端结果”
+                let handoff: Option<Value> = c
+                    .query_row(
+                        "SELECT summary_md, COALESCE(files_json,'[]'), COALESCE(tests_json,'{}'), created_at FROM handoffs WHERE task_id=? AND TRIM(COALESCE(summary_md,''))<>'' ORDER BY created_at DESC LIMIT 1",
+                        params![id],
+                        |r| {
+                            Ok(json!({
+                                "summary_md": db::row_str(r, 0),
+                                "files_json": serde_json::from_str::<Value>(&db::row_str(r, 1)).unwrap_or_else(|_| json!([])),
+                                "tests_json": serde_json::from_str::<Value>(&db::row_str(r, 2)).unwrap_or_else(|_| json!({})),
+                                "created_at": r.get::<_, i64>(3).unwrap_or(0),
+                            }))
+                        },
+                    )
+                    .ok();
+                v["handoff"] = json!(handoff);
                 respond(s, "200 OK", &v.to_string());
             }
             None => respond(s, "404 Not Found", r#"{"error":"任务不存在"}"#),

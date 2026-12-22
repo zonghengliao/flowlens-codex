@@ -183,6 +183,41 @@ async function tick(force = false) {
   }
 }
 
+// ---------- I3 全局搜索面板 ----------
+function openSearchPalette() {
+  openModal(`<div class="modal" style="width:min(720px,94vw)"><h3>全局搜索 <span class="hint">任务 / 项目 / 记忆 / 事件 · ⌘K</span></h3><input class="inp" id="gSearchInp" placeholder="输入关键词，例如 阻塞、预算、项目名…" autocomplete="off" /><div id="gSearchResults" style="margin-top:12px;max-height:56vh;overflow:auto"><div class="empty">输入关键词开始搜索</div></div><div class="mfoot"><button type="button" class="btn ghost" data-act="modal-close">关闭</button></div></div>`);
+  setTimeout(() => {
+    const inp = document.getElementById('gSearchInp');
+    if (!inp) return;
+    inp.focus();
+    let tm = null;
+    inp.addEventListener('input', () => {
+      clearTimeout(tm);
+      tm = setTimeout(async () => {
+        const q = inp.value.trim();
+        const box = document.getElementById('gSearchResults');
+        if (!q) { if (box) box.innerHTML = '<div class="empty">输入关键词开始搜索</div>'; return; }
+        try {
+          const r = await inv('global_search', { q });
+          if (!box) return;
+          const sec = (title, items, render) => items.length ? `<div class="sect"><h4>${title} (${items.length})</h4>${items.map(render).join('')}</div>` : '';
+          const html = sec('任务', r.tasks || [], (x) => `<button type="button" class="box" style="display:block;width:100%;text-align:left;margin-bottom:6px;cursor:pointer" data-act="gpick" data-typ="task" data-id="${esc(x.id)}"><b>${esc(x.title)}</b> <span class="chip">${esc(x.status)}</span><div class="hint">${esc(x.project || '')} · ${esc(x.id)}</div></button>`)
+            + sec('项目', r.projects || [], (x) => `<button type="button" class="box" style="display:block;width:100%;text-align:left;margin-bottom:6px;cursor:pointer" data-act="gpick" data-typ="project" data-id="${esc(x.id)}"><b>${esc(x.name)}</b><div class="hint">${esc((x.description || '').slice(0, 120))}</div></button>`)
+            + sec('记忆', r.memories || [], (x) => `<button type="button" class="box" style="display:block;width:100%;text-align:left;margin-bottom:6px;cursor:pointer" data-act="gpick" data-typ="memory" data-id="${esc(x.id)}"><b>${esc(x.title)}</b> <span class="chip">${esc(x.status)}</span><div class="hint">${esc(x.content || '')}</div></button>`)
+            + sec('事件', r.events || [], (x) => `<button type="button" class="box" style="display:block;width:100%;text-align:left;margin-bottom:6px;cursor:pointer" data-act="gpick" data-typ="event" data-id="${esc(x.task_id || '')}" data-task="${esc(x.task_id || '')}"><b>${esc(x.kind)}</b><div class="hint">${esc(x.payload || '')} · ${esc(clockTime(x.at))}</div></button>`);
+          box.innerHTML = html || '<div class="empty">没有匹配结果</div>';
+        } catch (e) { if (box) box.innerHTML = `<div class="empty">搜索失败：${esc(String(e.message || e))}</div>`; }
+      }, 180);
+    });
+  }, 30);
+}
+document.addEventListener('keydown', (ev) => {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault();
+    openSearchPalette();
+  }
+});
+
 // ---------- 顶栏 / 侧栏 ----------
 
 function renderChrome() {
@@ -196,6 +231,8 @@ function renderChrome() {
   }
   const dark = getTheme() === 'dark';
   setHtml('topRight', `
+    <button class="ibtn" data-act="global-search" title="全局搜索（⌘K / Ctrl+K）" aria-label="全局搜索"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></button>
+    <button class="ibtn" data-act="portfolio-view" title="跨项目总览" aria-label="跨项目总览"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></button>
     <span class="ver-chip" title="Codex 引擎版本">codex ${esc(S.boot?.codex_version || '…')}</span>
     <button class="ibtn" data-act="theme" title="${dark ? '切到亮色主题' : '切到暗色主题'}" aria-label="切换主题">${dark ? IC.sun : IC.moon}</button>
     <button class="ibtn" data-act="refresh" title="刷新">${IC.refresh}</button>`);
@@ -1095,9 +1132,13 @@ function drawerA2a(d) {
     ? `<div class="box"><div class="kv-row"><b>委派给</b><span>${esc(dg.peer_name || dg.peer_id)}（${esc(dg.peer_url || '')}）</span></div>
         <div class="kv-row"><b>对端任务</b><span class="mono">${esc(dg.remote_task_id)}</span></div>
         <div class="kv-row"><b>对端状态</b><span class="chip ${dg.remote_status === 'done' ? 'lime' : dg.remote_status === 'blocked' ? 'red' : ''}">${esc(dg.remote_status || '—')}</span></div>
-        <div class="set-foot" style="margin-top:10px"><button type="button" class="btn sm" data-act="sync-delegate" data-id="${esc(t.id)}">同步对端状态</button><span class="hint">${(S.settings && S.settings.a2a_autosync === false) ? '自动同步已关闭' : '每 60 秒自动同步'}</span></div></div>`
+        ${remoteSummary ? `<div class="box" style="margin-top:8px"><div class="kv-row"><b>对端完成摘要</b><span class="hint">可采纳为本地交接</span></div><div style="white-space:pre-wrap;font-size:12.5px;max-height:160px;overflow:auto;margin-top:6px">${esc(remoteSummary.slice(0, 1200))}</div></div>` : ''}
+        <div class="set-foot" style="margin-top:10px"><button type="button" class="btn sm" data-act="sync-delegate" data-id="${esc(t.id)}">同步对端状态</button>${dg.remote_status === 'done' ? `<button type="button" class="btn primary sm" data-act="adopt-delegate" data-id="${esc(t.id)}">采纳对端结果</button>` : ''}<span class="hint">${(S.settings && S.settings.a2a_autosync === false) ? '自动同步已关闭' : '每 60 秒自动同步'}</span></div></div>`
     : `<div class="empty">这个任务还没有对外委派。选一个协作伙伴，把任务派给对方团队的 agent；委派不会改变本任务状态，对端进展可随时同步回来。</div>`;
   const msgs = (d.a2a_messages || []);
+  let rj = {};
+  try { rj = JSON.parse(dg?.remote_json || '{}'); } catch { rj = {}; }
+  const remoteSummary = String((rj.handoff || {}).summary_md || '');
   return `
     <div class="sect"><h4>对外委派（A2A）</h4>${delegBox}
       <div class="set-grid" style="margin-top:12px">
@@ -1396,7 +1437,7 @@ async function submitForm(form) {
   } else if (f === 'chat') {
     await sendChat();
   } else if (f === 'settings') {
-    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false', wip_global: g('wip_global'), wip_per_project: g('wip_per_project'), webhook_url: g('webhook_url') };
+    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), daily_budget_cost_usd: g('daily_budget_cost_usd'), weekly_report_auto: document.getElementById('weeklyAutoChk')?.checked ? '1' : '0', auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false', wip_global: g('wip_global'), wip_per_project: g('wip_per_project'), webhook_url: g('webhook_url') };
     try {
       const r = await inv('update_settings', payload);
       S.settings = await inv('settings_info');
@@ -1760,6 +1801,68 @@ async function act(name, el, ev) {
         S.lastSchCheck = 0;
         await tick(true);
       } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'save-proj-budget': {
+      if (!S.projectId) { toast('先选一个项目', 'err'); break; }
+      try {
+        await inv('set_project_budget', { project_id: S.projectId, tokens: document.getElementById('projBudgetTokens')?.value || '', cost: document.getElementById('projBudgetCost')?.value || '' });
+        toast('项目预算已保存', 'ok'); await tick();
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'weekly-global': {
+      try {
+        const r = await inv('weekly_report');
+        openModal(`<div class="modal" style="width:min(760px,92vw)"><h3>全局周报（最近 7 天）</h3><div class="box prose" style="white-space:pre-wrap;max-height:58vh;overflow:auto;font-size:13px">${esc(r.text || '')}</div><div class="mfoot"><button type="button" class="btn ghost" data-act="modal-close">关闭</button><span class="grow"></span><button type="button" class="btn" data-act="weekly-copy">复制 Markdown</button><button type="button" class="btn primary" data-act="weekly-export">导出文件</button></div></div>`);
+        S._lastWeekly = r.text || '';
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'weekly-copy': {
+      try { await navigator.clipboard.writeText(S._lastWeekly || ''); toast('已复制周报', 'ok'); } catch { toast('复制失败，请手动选中', 'err'); }
+      break;
+    }
+    case 'weekly-export': {
+      try { const r = await inv('export_weekly_report'); toast(`已导出：${r.path}`, 'ok'); await tick(); } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'adopt-delegate': {
+      try {
+        const r = await inv('a2a_adopt', { id: el.dataset.id });
+        toast(r.duplicate ? '对端结果已经采纳过了' : '已采纳对端结果，写进交接包', 'ok');
+        if (r.duplicate) break;
+        S.drawerTab = 'handoff'; await tick();
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'global-search': {
+      openSearchPalette();
+      break;
+    }
+    case 'portfolio-view': {
+      try {
+        const r = await inv('portfolio_overview');
+        const rows = (r.projects || []).map((x) => `<tr><td>${esc(x.name)}</td><td>${x.running}</td><td>${x.pending}</td><td>${x.blocked ? `<span class="chip red">${x.blocked}</span>` : 0}</td><td>${x.done_today}</td><td class="mono">${fmtNum(x.today_tokens)}${x.budget_tokens ? ' / ' + fmtNum(x.budget_tokens) : ''}</td><td class="mono">$${Number(x.today_cost_usd || 0).toFixed(2)}${x.budget_cost_usd ? ' / $' + Number(x.budget_cost_usd).toFixed(2) : ''}</td><td>${x.runs_today ? Math.round((1 - x.failed_today / x.runs_today) * 100) + '%' : '—'}</td></tr>`).join('');
+        const g = r.global || {};
+        openModal(`<div class="modal" style="width:min(900px,94vw)"><h3>跨项目总览 ${g.paused ? '<span class="chip red">预算已熔断</span>' : g.warn ? '<span class="chip amber">预算超 80%</span>' : ''}</h3><div class="set-desc">今日全局 tokens ${fmtNum(g.today_tokens || 0)}${g.daily_budget_tokens ? ' / ' + fmtNum(g.daily_budget_tokens) : ''} · 费用 $${Number(g.today_cost_usd || 0).toFixed(2)}${g.daily_budget_cost_usd ? ' / $' + Number(g.daily_budget_cost_usd).toFixed(2) : ''}</div><div style="overflow:auto;margin-top:10px"><table class="tbl"><thead><tr><th>项目</th><th>运行中</th><th>待办</th><th>阻塞</th><th>今日完成</th><th>今日 tokens</th><th>今日费用</th><th>今日成功率</th></tr></thead><tbody>${rows || '<tr><td colspan="8">还没有项目</td></tr>'}</tbody></table></div><div class="mfoot"><button type="button" class="btn ghost" data-act="modal-close">关闭</button></div></div>`);
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      break;
+    }
+    case 'gpick': {
+      const typ = el.dataset.typ; const id = el.dataset.id;
+      if (typ === 'task' || typ === 'event') {
+        const tid = typ === 'task' ? id : (el.dataset.task || '');
+        if (tid) {
+          closeModal(); S.page = 'board'; await tick();
+          S.drawerId = tid; S.drawerTab = 'overview'; S.detail = null;
+          try { S.detail = await inv('task_detail', { task_id: tid }); renderDrawer(); } catch (e) { toast(e.message || String(e), 'err'); }
+        }
+      } else if (typ === 'project') {
+        closeModal(); S.projectId = id; localStorage.setItem('flc.project', id); S.boot = await inv('bootstrap'); S.page = 'board'; await tick();
+      } else if (typ === 'memory') {
+        closeModal(); S.page = 'memory'; S.memFilter = 'all'; S.memQ = ''; await tick();
+      }
       break;
     }
     case 'gen-report': {
@@ -2357,13 +2460,17 @@ function renderSettings() {
       </div>
 
       <div class="set-card">
-        <h3>预算、并发与预审</h3>
-        <div class="set-desc">每日 token 上限（所有项目合计，UTC 零点重置；0 = 不限制）。任务/项目级可在任务与项目里单独设。到 80% 预警一次，超限自动终止本次运行并阻塞。</div>
+        <h3>预算、并发上限与预审</h3>
+        <div class="set-desc">每日 token / 费用上限（所有项目合计，UTC 零点重置；0 = 不限制）。用到 80% 预警一次，用尽后自动暂停派发新任务、写事件并通知。</div>
         <div class="set-grid" style="margin-top:12px">
           <div class="field"><label>每日 token 预算</label><input class="inp mono" name="daily_budget_tokens" value="${esc(st.daily_budget_tokens || '')}" placeholder="0" /></div>
-          <div class="field"><label>今日已用</label><div class="path-box">${fmtNum(st.today_tokens || 0)} tokens</div></div>
+          <div class="field"><label>每日费用预算（美元）</label><input class="inp mono" name="daily_budget_cost_usd" value="${esc(st.daily_budget_cost_usd || '')}" placeholder="0" /></div>
         </div>
-        <div class="set-desc" style="margin-top:12px">并发额度（1–8）：全局上限 = 同时在跑的任务数；单项目上限默认 1（同项目串行，避免工作区互踩）。占满时新任务自动排队；两个项目共用同一仓库路径时仍强制串行。</div>
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>今日已用</label><div class="path-box">${fmtNum(st.today_tokens || 0)} tokens · $${Number(st.today_cost_usd || 0).toFixed(2)} ${st.budget_paused ? '<span class="chip red">已熔断</span>' : st.budget_warn ? '<span class="chip amber">超 80%</span>' : ''}</div></div>
+          <div class="field"><label>当前项目每日预算 <span class="hint">${S.projectId ? esc(project()?.name || '') : '先选项目'}（0 = 不单独限制）</span></label><div style="display:flex;gap:6px"><input class="inp mono" id="projBudgetTokens" placeholder="tokens" value="${esc(((st.project_budgets || {})[S.projectId] || {}).tokens || '')}" /><input class="inp mono" id="projBudgetCost" placeholder="美元" value="${esc(((st.project_budgets || {})[S.projectId] || {}).cost || '')}" /><button type="button" class="btn sm" data-act="save-proj-budget" ${S.projectId ? '' : 'disabled'}>保存项目预算</button></div></div>
+        </div>
+        <div class="set-desc" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line,#2a2f3a)"><b>并发上限</b>（1–8）：全局上限 = 同时在跑的任务数；单项目上限默认 1（同项目串行，避免工作区互踩）。占满时新任务自动排队；两个项目共用同一仓库路径时仍强制串行。</div>
         <div class="set-grid" style="margin-top:12px">
           <div class="field"><label>全局并发上限</label><input class="inp mono" name="wip_global" value="${esc(st.wip_global || '2')}" placeholder="2" /></div>
           <div class="field"><label>单项目并发上限</label><input class="inp mono" name="wip_per_project" value="${esc(st.wip_per_project || '1')}" placeholder="1" /></div>
@@ -2399,7 +2506,12 @@ function renderSettings() {
         <div class="set-desc">基于本地数据统计；成功率较上周期下降超过 10 个百分点会自动标出回归。</div>
         <div class="set-foot" style="justify-content:flex-start">
           <button type="button" class="btn sm" data-act="gen-report" data-days="1">生成日报</button>
-          <button type="button" class="btn sm" data-act="gen-report" data-days="7">生成周报</button>
+          <button type="button" class="btn sm" data-act="gen-report" data-days="7">项目周报</button>
+          <button type="button" class="btn sm" data-act="weekly-global">全局周报</button>
+          <button type="button" class="btn sm" data-act="weekly-export">导出全局周报</button>
+        </div>
+        <label class="check-line" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="weeklyAutoChk" ${st.weekly_report_auto !== false ? 'checked' : ''}/> 每 7 天自动生成全局周报到 exports 目录 <span class="hint">上次：${st.weekly_report_last ? clockTime(Number(st.weekly_report_last)) : '还没有'}</span></label>
+        <div class="set-foot" style="justify-content:flex-start">
           <button type="button" class="btn sm" data-act="project-health">项目体检</button>
           <button type="button" class="btn sm" data-act="verify-backup">备份一致性校验</button>
         </div>

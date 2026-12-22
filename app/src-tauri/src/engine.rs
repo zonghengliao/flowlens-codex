@@ -438,6 +438,7 @@ impl Engine {
                     if on {
                         eng.a2a_sync_all();
                     }
+                    eng.auto_weekly_if_due();
                 });
             }
         }
@@ -1344,6 +1345,271 @@ impl Engine {
         Ok(json!({"pending": true, "name": name, "scheduled": r}))
     }
 
+    /// I2：采纳对端完成结果——把最后一次同步回来的对端交接摘要写成本地任务交接记录
+    pub fn a2a_adopt(&self, task_id: &str) -> Result<Value, String> {
+        let c = self.db.lock().unwrap();
+        let (peer_name, remote_id, remote_status, remote_json): (String, String, String, String) = c
+            .query_row(
+                "SELECT COALESCE(p.name,'协作伙伴'), COALESCE(d.remote_task_id,''), COALESCE(d.remote_status,''), COALESCE(d.remote_json,'{}') FROM task_delegations d LEFT JOIN a2a_peers p ON p.id=d.peer_id WHERE d.task_id=?",
+                params![task_id],
+                |r| Ok((db::row_str(r, 0), db::row_str(r, 1), db::row_str(r, 2), db::row_str(r, 3))),
+            )
+            .map_err(|_| "这个任务还没有对外委派记录".to_string())?;
+        if remote_status != "done" {
+            return Err(format!(
+                "对端任务还没完成（当前 {remote_status}），等它 done 再采纳"
+            ));
+        }
+        let rv: Value = serde_json::from_str(&remote_json).unwrap_or_else(|_| json!({}));
+        let h = rv.get("handoff").cloned().unwrap_or(Value::Null);
+        let summary = h
+            .get("summary_md")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if summary.is_empty() {
+            return Err("对端没有可采纳的完成摘要".into());
+        }
+        let already: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM handoffs WHERE task_id=? AND summary_md LIKE ?",
+                params![task_id, format!("%[对端采纳 {}]%", peer_name)],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if already > 0 {
+            return Ok(
+                json!({"adopted": false, "duplicate": true, "message": "对端结果已经采纳过了"}),
+            );
+        }
+        let hid = db::new_id("hof");
+        let body = format!(
+            "[对端采纳 {}] 来源 {} / {}\n\n{}",
+            peer_name,
+            peer_name,
+            if remote_id.is_empty() {
+                task_id
+            } else {
+                &remote_id
+            },
+            summary
+        );
+        let files = h
+            .get("files_json")
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+            .to_string();
+        let tests = h
+            .get("tests_json")
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+            .to_string();
+        c.execute(
+            "INSERT INTO handoffs(id,task_id,run_id,done_json,next_json,files_json,tests_json,blockers_json,questions_json,summary_md,context_tokens,edited_by_human,created_at) VALUES(?1,?2,NULL,'[]','[]',?3,?4,'[]','[]',?5,0,0,?6)",
+            params![hid, task_id, files, tests, body, now()],
+        )
+        .map_err(|e| format!("写入交接失败: {e}"))?;
+        db::event(
+            &c,
+            Some(task_id),
+            None,
+            "a2a_result_adopted",
+            "human",
+            json!({"peer": peer_name, "remote_task_id": remote_id, "handoff_id": hid}),
+        );
+        db::audit(
+            &c,
+            "human",
+            "a2a_adopt",
+            task_id,
+            json!({"peer": peer_name, "handoff_id": hid}),
+        );
+        Ok(json!({"adopted": true, "handoff_id": hid, "summary": summary, "peer": peer_name}))
+    }
+
+    /// I3：全局搜索（任务 / 项目 / 记忆 / 事件）
+    pub fn global_search(&self, q: &str) -> Value {
+        let q = q.trim();
+        if q.is_empty() {
+            return json!({"query": "", "tasks": [], "projects": [], "memories": [], "events": []});
+        }
+        let like = format!("%{}%", q.replace('%', "").replace('_', ""));
+        let c = self.db.lock().unwrap();
+        let mut tasks = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT t.id, t.title, t.status, t.project_id, COALESCE(p.name,'') FROM tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.deleted_at IS NULL AND (t.title LIKE ?1 OR t.spec_md LIKE ?1 OR t.id LIKE ?1) ORDER BY t.updated_at DESC LIMIT 20",
+        ) {
+            if let Ok(rs) = st.query_map(params![like], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2), "project_id": db::row_str(r,3), "project": db::row_str(r,4)}))) {
+                for x in rs.flatten() { tasks.push(x); }
+            }
+        }
+        let mut projects = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT id, name, COALESCE(description,'') FROM projects WHERE deleted_at IS NULL AND (name LIKE ?1 OR description LIKE ?1 OR id LIKE ?1) ORDER BY updated_at DESC LIMIT 10",
+        ) {
+            if let Ok(rs) = st.query_map(params![like], |r| Ok(json!({"id": db::row_str(r,0), "name": db::row_str(r,1), "description": db::row_str(r,2)}))) {
+                for x in rs.flatten() { projects.push(x); }
+            }
+        }
+        let mut memories = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT id, title, content, status, project_id FROM memories WHERE deleted_at IS NULL AND (title LIKE ?1 OR content LIKE ?1) ORDER BY updated_at DESC LIMIT 12",
+        ) {
+            if let Ok(rs) = st.query_map(params![like], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "content": trim_text(&db::row_str(r,2), 160), "status": db::row_str(r,3), "project_id": db::row_str(r,4)}))) {
+                for x in rs.flatten() { memories.push(x); }
+            }
+        }
+        let mut events = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT id, task_id, kind, actor, at, payload_json FROM task_events WHERE kind LIKE ?1 OR payload_json LIKE ?1 ORDER BY id DESC LIMIT 12",
+        ) {
+            if let Ok(rs) = st.query_map(params![like], |r| Ok(json!({"id": r.get::<_, i64>(0).unwrap_or(0), "task_id": db::row_str(r,1), "kind": db::row_str(r,2), "actor": db::row_str(r,3), "at": r.get::<_, i64>(4).unwrap_or(0), "payload": trim_text(&db::row_str(r,5), 120)}))) {
+                for x in rs.flatten() { events.push(x); }
+            }
+        }
+        json!({"query": q, "tasks": tasks, "projects": projects, "memories": memories, "events": events})
+    }
+
+    /// I3：跨项目总览（健康度、阻塞、今日用量）
+    pub fn portfolio_overview(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let day_start = today_start();
+        let mut rows = Vec::new();
+        if let Ok(mut st) = c.prepare(
+            "SELECT p.id, p.name, (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status IN ('ready','todo')), (SELECT COUNT(*) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=p.id AND r.status IN ('starting','running','waiting_approval','verifying')), (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='blocked'), (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='done' AND COALESCE(t.done_at,0)>=?), (SELECT COALESCE(SUM(r.tokens_in+r.tokens_out),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=p.id AND r.started_at>=?), (SELECT COUNT(*) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=p.id AND r.started_at>=? AND r.status='failed'), (SELECT COUNT(*) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=p.id AND r.started_at>=?), (SELECT COALESCE(SUM(r.cost_usd),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=p.id AND r.started_at>=?) FROM projects p WHERE p.deleted_at IS NULL ORDER BY p.updated_at DESC",
+        ) {
+            if let Ok(rs) = st.query_map(params![day_start, day_start, day_start, day_start, day_start], |r| {
+                let pid = db::row_str(r, 0);
+                let tokens: i64 = r.get::<_, i64>(6).unwrap_or(0);
+                let runs: i64 = r.get::<_, i64>(8).unwrap_or(0);
+                let failed: i64 = r.get::<_, i64>(7).unwrap_or(0);
+                let cost: f64 = r.get::<_, f64>(9).unwrap_or(0.0);
+                Ok(json!({"id": pid, "name": db::row_str(r,1), "pending": r.get::<_, i64>(2).unwrap_or(0), "running": r.get::<_, i64>(3).unwrap_or(0), "blocked": r.get::<_, i64>(4).unwrap_or(0), "done_today": r.get::<_, i64>(5).unwrap_or(0), "today_tokens": tokens, "failed_today": failed, "runs_today": runs, "today_cost_usd": cost, "budget_tokens": get_setting_raw(&c, &format!("proj_budget_tokens:{pid}")).and_then(|x| x.parse::<i64>().ok()).filter(|n| *n > 0), "budget_cost_usd": get_setting_raw(&c, &format!("proj_budget_cost:{pid}")).and_then(|x| x.parse::<f64>().ok()).filter(|n| *n > 0.0)}))
+            }) {
+                for x in rs.flatten() { rows.push(x); }
+            }
+        }
+        let g = budget_status(&c, None);
+        json!({"projects": rows, "global": g, "generated_at": now()})
+    }
+
+    /// I4：全局周报（最近 7 天），Markdown
+    pub fn weekly_report(&self) -> Value {
+        let c = self.db.lock().unwrap();
+        let start = now() - 7 * 86400;
+        let runs: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM task_runs WHERE COALESCE(started_at,0)>=?",
+                params![start],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let ok_runs: i64 = c.query_row("SELECT COUNT(*) FROM task_runs WHERE COALESCE(started_at,0)>=? AND status='succeeded'", params![start], |r| r.get(0)).unwrap_or(0);
+        let tokens: i64 = c.query_row("SELECT COALESCE(SUM(tokens_in+tokens_out),0) FROM task_runs WHERE COALESCE(started_at,0)>=?", params![start], |r| r.get(0)).unwrap_or(0);
+        let cost: f64 = c
+            .query_row(
+                "SELECT COALESCE(SUM(cost_usd),0) FROM task_runs WHERE COALESCE(started_at,0)>=?",
+                params![start],
+                |r| r.get(0),
+            )
+            .unwrap_or(0.0);
+        let avg_secs: f64 = c.query_row("SELECT COALESCE(AVG(CASE WHEN ended_at>started_at THEN ended_at-started_at END),0) FROM task_runs WHERE COALESCE(started_at,0)>=?", params![start], |r| r.get(0)).unwrap_or(0.0);
+        let done_today: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status='done' AND COALESCE(done_at,0)>=?", params![start], |r| r.get(0)).unwrap_or(0);
+        let mut md = String::from("# FlowLens 周报（最近 7 天）\n\n");
+        md.push_str(&format!("- 运行 {} 次，成功 {} 次，成功率 {:.0}%\n- 完成任务 {} 个\n- 消耗 tokens {}，费用 ${:.2}\n- 平均运行时长 {:.0} 秒\n", runs, ok_runs, if runs > 0 { ok_runs as f64 * 100.0 / runs as f64 } else { 0.0 }, done_today, tokens, cost, avg_secs));
+        let mut done = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT t.title, COALESCE(p.name,''), COALESCE(t.done_at,0) FROM tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.deleted_at IS NULL AND t.status='done' AND COALESCE(t.done_at,0)>=? ORDER BY t.done_at DESC LIMIT 30") {
+            if let Ok(rs) = st.query_map(params![start], |r| Ok((db::row_str(r,0), db::row_str(r,1), r.get::<_, i64>(2).unwrap_or(0)))) {
+                for (t, p, d) in rs.flatten() { done.push((t, p, d)); }
+            }
+        }
+        md.push_str("\n## 本周完成\n");
+        if done.is_empty() {
+            md.push_str("（无）\n");
+        }
+        for (t, p, _) in &done {
+            md.push_str(&format!("- [{p}] {t}\n"));
+        }
+        let mut blocked = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT t.title, COALESCE(p.name,''), COALESCE(t.blocker_reason,'') FROM tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.deleted_at IS NULL AND t.status='blocked' ORDER BY t.updated_at DESC LIMIT 20") {
+            if let Ok(rs) = st.query_map([], |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2)))) {
+                for x in rs.flatten() { blocked.push(x); }
+            }
+        }
+        md.push_str("\n## 当前阻塞\n");
+        if blocked.is_empty() {
+            md.push_str("（无）\n");
+        }
+        for (t, p, why) in &blocked {
+            md.push_str(&format!("- [{p}] {t}：{why}\n"));
+        }
+        let mut fail = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT COALESCE(NULLIF(TRIM(exit_reason),''),'未记录原因'), COUNT(*) FROM task_runs WHERE COALESCE(started_at,0)>=? AND status='failed' GROUP BY 1 ORDER BY 2 DESC LIMIT 5") {
+            if let Ok(rs) = st.query_map(params![start], |r| Ok((db::row_str(r,0), r.get::<_, i64>(1).unwrap_or(0)))) {
+                for x in rs.flatten() { fail.push(x); }
+            }
+        }
+        md.push_str("\n## 失败原因 Top\n");
+        if fail.is_empty() {
+            md.push_str("（无）\n");
+        }
+        for (reason, n) in &fail {
+            md.push_str(&format!("- {reason}：{n} 次\n"));
+        }
+        let mut pj = Vec::new();
+        if let Ok(mut st) = c.prepare("SELECT p.name, (SELECT COUNT(*) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=p.id AND COALESCE(r.started_at,0)>=?), (SELECT COALESCE(SUM(r.tokens_in+r.tokens_out),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=p.id AND COALESCE(r.started_at,0)>=?), (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='done' AND COALESCE(t.done_at,0)>=?) FROM projects p WHERE p.deleted_at IS NULL") {
+            if let Ok(rs) = st.query_map(params![start, start, start], |r| Ok((db::row_str(r,0), r.get::<_, i64>(1).unwrap_or(0), r.get::<_, i64>(2).unwrap_or(0), r.get::<_, i64>(3).unwrap_or(0)))) {
+                for x in rs.flatten() { pj.push(x); }
+            }
+        }
+        md.push_str("\n## 分项目\n");
+        for (name, rn, tk, dn) in &pj {
+            md.push_str(&format!(
+                "- {name}：完成 {dn} 个，运行 {rn} 次，tokens {tk}\n"
+            ));
+        }
+        json!({"text": md, "stats": {"runs": runs, "succeeded": ok_runs, "tokens": tokens, "cost_usd": cost, "done": done_today, "generated_at": now()}})
+    }
+
+    /// I4：导出周报到 exports/weekly-YYYYMMDD.md
+    pub fn export_weekly_report(&self) -> Result<Value, String> {
+        let r = self.weekly_report();
+        let dir = db::data_dir().join("exports");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+        let path = dir.join(format!("weekly-{}.md", day_stamp()));
+        std::fs::write(&path, r["text"].as_str().unwrap_or(""))
+            .map_err(|e| format!("写周报失败: {e}"))?;
+        if let Ok(c) = self.db.lock() {
+            db::set_setting(&c, "weekly_report_last", &now().to_string());
+            db::audit(
+                &c,
+                "system",
+                "export_weekly_report",
+                "",
+                json!({"path": path.to_string_lossy()}),
+            );
+        }
+        Ok(json!({"path": path.to_string_lossy(), "text": r["text"], "stats": r["stats"]}))
+    }
+
+    /// I4：每周自动生成一次周报（后台线程每分钟调用，按 7 天周期判断）
+    pub fn auto_weekly_if_due(&self) {
+        {
+            let c = self.db.lock().unwrap();
+            if get_setting_raw(&c, "weekly_report_auto").as_deref() == Some("0") {
+                return;
+            }
+            let last: i64 = get_setting_raw(&c, "weekly_report_last")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if now() - last < 7 * 86400 {
+                return;
+            }
+        }
+        let _ = self.export_weekly_report();
+    }
+
     /// H3：用量与耗时明细——按项目、按角色、失败原因排行、近 14 天趋势
     pub fn insights_detail(&self) -> Value {
         let c = self.db.lock().unwrap();
@@ -1983,6 +2249,7 @@ impl Engine {
                 "同项目已有 {active_proj} 个任务在运行（单项目并发上限 {wip_proj}），项目内保持串行，等它结束再派"
             ));
         }
+        budget_guard(c, my_proj)?;
         let pending_children: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE parent_id=? AND status!='done' AND status!='cancelled' AND deleted_at IS NULL", params![task_id], |r| r.get(0)).unwrap_or(0);
         if pending_children > 0 {
             return Err(format!(
@@ -3087,7 +3354,10 @@ impl Engine {
                     Ok(_) => {}
                     Err(e) => {
                         // 并发额度满 / 共仓冲突：静默跳过，已记录在任务状态里，不当异常刷事件
-                        if e.contains("并发上限") || e.contains("文件集会冲突") {
+                        if e.contains("并发上限")
+                            || e.contains("文件集会冲突")
+                            || e.contains("预算")
+                        {
                             continue;
                         }
                         if let Ok(c) = eng.db.lock() {
@@ -6045,6 +6315,185 @@ pub fn pr_refresh(db: &Arc<Mutex<Connection>>, task_id: &str) -> Result<Value, S
 }
 
 /// 并发额度：全局上限、单项目上限（settings 的 wip_global / wip_per_project；默认 2 / 1，上限 8）
+/// 当天 UTC 零点（与 today_tokens 判定一致）
+pub fn today_start() -> i64 {
+    now() / 86400 * 86400
+}
+
+pub fn day_stamp() -> String {
+    if let Ok(c) = Connection::open_in_memory() {
+        if let Ok(s) = c.query_row("SELECT date('now','localtime')", [], |r| {
+            r.get::<_, String>(0)
+        }) {
+            return s.replace('-', "");
+        }
+    }
+    "weekly".into()
+}
+
+/// 预算状态：全局当日 tokens / 费用 + 各项目设置的上限与用量
+pub fn budget_status(c: &Connection, only_project: Option<&str>) -> Value {
+    let start = today_start();
+    let today_tokens: i64 = c
+        .query_row("SELECT COALESCE(SUM(tokens_in+tokens_out),0) FROM task_runs WHERE COALESCE(started_at,0)>=?", params![start], |r| r.get(0))
+        .unwrap_or(0);
+    let today_cost: f64 = c
+        .query_row(
+            "SELECT COALESCE(SUM(cost_usd),0) FROM task_runs WHERE COALESCE(started_at,0)>=?",
+            params![start],
+            |r| r.get(0),
+        )
+        .unwrap_or(0.0);
+    let limit_tokens: i64 = get_setting_raw(c, "daily_budget_tokens")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(0);
+    let limit_cost: f64 = get_setting_raw(c, "daily_budget_cost_usd")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|n| *n > 0.0)
+        .unwrap_or(0.0);
+    let over = (limit_tokens > 0 && today_tokens >= limit_tokens)
+        || (limit_cost > 0.0 && today_cost >= limit_cost);
+    let warn = (limit_tokens > 0 && today_tokens as f64 >= limit_tokens as f64 * 0.8)
+        || (limit_cost > 0.0 && today_cost >= limit_cost * 0.8);
+    let mut project_budgets = serde_json::Map::new();
+    if let Ok(mut st) =
+        c.prepare("SELECT key, value_json FROM settings WHERE key LIKE 'proj_budget_%'")
+    {
+        if let Ok(rs) = st.query_map([], |r| Ok((db::row_str(r, 0), db::row_str(r, 1)))) {
+            for (k, v) in rs.flatten() {
+                if let Some(rest) = k.strip_prefix("proj_budget_tokens:") {
+                    if only_project.map(|p| p == rest).unwrap_or(true) {
+                        let e = project_budgets
+                            .entry(rest.to_string())
+                            .or_insert_with(|| json!({}));
+                        e["tokens"] = json!(v.parse::<i64>().ok());
+                    }
+                } else if let Some(rest) = k.strip_prefix("proj_budget_cost:") {
+                    if only_project.map(|p| p == rest).unwrap_or(true) {
+                        let e = project_budgets
+                            .entry(rest.to_string())
+                            .or_insert_with(|| json!({}));
+                        e["cost"] = json!(v.parse::<f64>().ok());
+                    }
+                }
+            }
+        }
+    }
+    json!({"today_tokens": today_tokens, "today_cost_usd": today_cost, "daily_budget_tokens": limit_tokens, "daily_budget_cost_usd": limit_cost, "paused": over, "warn": warn && !over, "project_budgets": project_budgets})
+}
+
+/// 派发前的预算闸门：全局或当前项目任意一项用尽就拒绝，并在当天首次触发时写事件+通知
+fn budget_guard(c: &Connection, project_id: &str) -> Result<(), String> {
+    let start = today_start();
+    let g = budget_status(c, Some(project_id));
+    let mut reasons: Vec<String> = Vec::new();
+    let tt = g["today_tokens"].as_i64().unwrap_or(0);
+    let tc = g["today_cost_usd"].as_f64().unwrap_or(0.0);
+    let lt = g["daily_budget_tokens"].as_i64().unwrap_or(0);
+    let lc = g["daily_budget_cost_usd"].as_f64().unwrap_or(0.0);
+    if lt > 0 && tt >= lt {
+        reasons.push(format!("每日 token 预算已用尽（{tt}/{lt}）"));
+    }
+    if lc > 0.0 && tc >= lc {
+        reasons.push(format!("每日费用预算已用尽（${tc:.2}/${lc:.2}）"));
+    }
+    let pt: i64 = get_setting_raw(c, &format!("proj_budget_tokens:{project_id}"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let pc: f64 = get_setting_raw(c, &format!("proj_budget_cost:{project_id}"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let p_tokens: i64 = c.query_row("SELECT COALESCE(SUM(r.tokens_in+r.tokens_out),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=?1 AND COALESCE(r.started_at,0)>=?2", params![project_id, start], |r| r.get(0)).unwrap_or(0);
+    let p_cost: f64 = c.query_row("SELECT COALESCE(SUM(r.cost_usd),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=?1 AND COALESCE(r.started_at,0)>=?2", params![project_id, start], |r| r.get(0)).unwrap_or(0.0);
+    if pt > 0 && p_tokens >= pt {
+        reasons.push(format!("本项目 token 预算已用尽（{p_tokens}/{pt}）"));
+    }
+    if pc > 0.0 && p_cost >= pc {
+        reasons.push(format!("本项目费用预算已用尽（${p_cost:.2}/${pc:.2}）"));
+    }
+    if reasons.is_empty() {
+        let day = now() / 86400;
+        let warned_tok: bool = lt > 0 && (tt as f64) >= (lt as f64) * 0.8;
+        let warned_cost: bool = lc > 0.0 && tc >= lc * 0.8;
+        let warned_proj: bool =
+            (pt > 0 && p_tokens as f64 >= pt as f64 * 0.8) || (pc > 0.0 && p_cost >= pc * 0.8);
+        let warned_day: i64 = get_setting_raw(c, "budget_warn_day")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if (warned_tok || warned_cost || warned_proj) && warned_day != day {
+            db::set_setting(c, "budget_warn_day", &day.to_string());
+            let msg = format!("预算已用超过 80%：今日 tokens {tt}，费用 ${tc:.2}");
+            db::event(
+                c,
+                Some(""),
+                None,
+                "budget_warn",
+                "system",
+                json!({"message": msg, "today_tokens": tt, "today_cost_usd": tc, "limit_tokens": lt, "limit_cost_usd": lc, "project_id": project_id}),
+            );
+            let _ = crate::os_notify("FlowLens · 预算预警", &msg);
+            fire_webhook_static(c, "budget_warn", &msg);
+        }
+        return Ok(());
+    }
+    let day = now() / 86400;
+    let block_day: i64 = get_setting_raw(c, "budget_block_day")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if block_day != day {
+        db::set_setting(c, "budget_block_day", &day.to_string());
+        let msg = format!(
+            "今日预算已用尽，已自动暂停派发新任务：{}",
+            reasons.join("；")
+        );
+        db::event(
+            c,
+            Some(project_id),
+            None,
+            "budget_paused",
+            "system",
+            json!({"message": msg, "reasons": reasons}),
+        );
+        let _ = crate::os_notify("FlowLens · 预算熔断", &msg);
+        fire_webhook_static(c, "budget_paused", &msg);
+    }
+    Err(format!(
+        "{}，今日不再派发（可在设置里调高预算或明天再跑）",
+        reasons.join("；")
+    ))
+}
+
+/// 持有数据库锁时用的最小 Webhook 发送（后台线程 curl，不重入 db 锁）
+fn fire_webhook_static(c: &Connection, kind: &str, text: &str) {
+    let url = get_setting_raw(c, "webhook_url").unwrap_or_default();
+    if url.trim().is_empty() {
+        return;
+    }
+    let line = format!("【FlowLens】{text}");
+    let body = json!({"event": kind, "text": line, "msg_type": "text", "content": {"text": line}})
+        .to_string();
+    let url = url.trim().to_string();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("curl")
+            .args([
+                "-sS",
+                "-m",
+                "8",
+                "-o",
+                "/dev/null",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                &body,
+                &url,
+            ])
+            .status();
+    });
+}
+
 pub fn wip_limits(c: &Connection) -> (usize, usize) {
     let parse = |k: &str, d: usize| {
         get_setting_raw(c, k)
@@ -6927,7 +7376,84 @@ impl Engine {
         );
         v["backup_keep"] = json!(get_setting_raw(&self.db.lock().unwrap(), "backup_keep")
             .unwrap_or_else(|| "20".to_string()));
+        let bs = budget_status(&self.db.lock().unwrap(), None);
+        v["today_cost_usd"] = json!(bs["today_cost_usd"]);
+        v["daily_budget_cost_usd"] = json!(bs["daily_budget_cost_usd"]);
+        v["budget_paused"] = json!(bs["paused"]);
+        v["budget_warn"] = json!(bs["warn"]);
+        v["project_budgets"] = bs["project_budgets"].clone();
+        v["weekly_report_last"] =
+            json!(
+                get_setting_raw(&self.db.lock().unwrap(), "weekly_report_last").unwrap_or_default()
+            );
+        v["weekly_report_auto"] = json!(
+            get_setting_raw(&self.db.lock().unwrap(), "weekly_report_auto").as_deref() != Some("0")
+        );
         v
+    }
+
+    /// I1：当前预算状态（全局 + 各项目当日用量/上限）
+    pub fn budget_info(&self) -> Value {
+        budget_status(&self.db.lock().unwrap(), None)
+    }
+
+    /// I1：设置当前项目每日预算（tokens / 费用，0 或空 = 不限制）
+    pub fn set_project_budget(&self, p: &Value) -> Result<Value, String> {
+        let pid = p
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if pid.is_empty() {
+            return Err("缺少 project_id".into());
+        }
+        let c = self.db.lock().unwrap();
+        let exists: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE id=? AND deleted_at IS NULL",
+                params![pid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err("项目不存在".into());
+        }
+        for (field, key) in [
+            ("tokens", "proj_budget_tokens"),
+            ("cost", "proj_budget_cost"),
+        ] {
+            let raw = p
+                .get(field)
+                .and_then(|v| match v {
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::String(x) => Some(x.trim().to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let k = format!("{key}:{pid}");
+            if raw.is_empty() || raw == "0" {
+                let _ = c.execute("DELETE FROM settings WHERE key=?", params![k]);
+            } else {
+                let ok = if field == "tokens" {
+                    raw.parse::<i64>().map(|n| n > 0).unwrap_or(false)
+                } else {
+                    raw.parse::<f64>()
+                        .map(|n| n > 0.0 && n.is_finite())
+                        .unwrap_or(false)
+                };
+                if !ok {
+                    return Err(if field == "tokens" {
+                        format!("tokens 上限要是正整数：{raw}")
+                    } else {
+                        format!("费用上限要是正数：{raw}")
+                    });
+                }
+                let _ = c.execute("INSERT INTO settings(key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at", params![k, raw, now()]);
+            }
+        }
+        db::audit(&c, "human", "set_project_budget", &pid, p.clone());
+        Ok(budget_status(&c, Some(&pid)))
     }
 
     /// 保存设置。data_dir 写进 config.json（启动期生效，需要重启）；
@@ -6971,6 +7497,8 @@ impl Engine {
                 "codex_bin",
                 "codex_args",
                 "daily_budget_tokens",
+                "daily_budget_cost_usd",
+                "weekly_report_auto",
                 "auto_pre_review",
                 "webhook_url",
                 "wip_global",
@@ -6994,6 +7522,18 @@ impl Engine {
                     } else {
                         if key == "codex_bin" && codex_version_for(t) == "不可用" {
                             return Err(format!("找不到可执行的 codex：{t}"));
+                        }
+                        if key == "daily_budget_tokens" {
+                            match t.parse::<i64>() {
+                                Ok(n) if n >= 0 => {}
+                                _ => return Err(format!("每日 token 预算要填非负整数：{t}")),
+                            }
+                        }
+                        if key == "daily_budget_cost_usd" {
+                            match t.parse::<f64>() {
+                                Ok(n) if n >= 0.0 && n.is_finite() => {}
+                                _ => return Err(format!("每日费用预算要填非负数：{t}")),
+                            }
                         }
                         if key == "wip_global" || key == "wip_per_project" {
                             match t.parse::<usize>() {

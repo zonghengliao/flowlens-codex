@@ -210,6 +210,41 @@ fn insights_detail(state: State<Engine>) -> Value {
 }
 
 #[tauri::command]
+fn a2a_adopt(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.a2a_adopt(&s(&payload, "id"))
+}
+
+#[tauri::command]
+fn budget_info(state: State<Engine>) -> Value {
+    state.budget_info()
+}
+
+#[tauri::command]
+fn set_project_budget(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.set_project_budget(&payload)
+}
+
+#[tauri::command]
+fn global_search(state: State<Engine>, payload: Value) -> Value {
+    state.global_search(&s(&payload, "q"))
+}
+
+#[tauri::command]
+fn portfolio_overview(state: State<Engine>) -> Value {
+    state.portfolio_overview()
+}
+
+#[tauri::command]
+fn weekly_report(state: State<Engine>) -> Value {
+    state.weekly_report()
+}
+
+#[tauri::command]
+fn export_weekly_report(state: State<Engine>) -> Result<Value, String> {
+    state.export_weekly_report()
+}
+
+#[tauri::command]
 fn schedule_restore(state: State<Engine>, payload: Value) -> Result<Value, String> {
     state.schedule_restore(&s(&payload, "name"))
 }
@@ -658,6 +693,13 @@ pub fn run() {
             export_pack,
             import_pack,
             insights_detail,
+            a2a_adopt,
+            budget_info,
+            set_project_budget,
+            global_search,
+            portfolio_overview,
+            weekly_report,
+            export_weekly_report,
             schedule_restore,
             restart_app,
             alerts,
@@ -2051,6 +2093,100 @@ mod tests {
         assert!(r6["board_port"].is_null(), "{r6}");
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(std::net::TcpStream::connect(("127.0.0.1", 18937)).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn stage_i_budget_search_weekly_and_adopt() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        let repo = dir.join("repo-i");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO projects(id,name,repo_path,created_at) VALUES('pi','甲项目',?,1)",
+                rusqlite::params![repo.to_str().unwrap()],
+            )
+            .unwrap();
+            c.execute("INSERT INTO tasks(id,project_id,title,status,created_at,role_id) VALUES('ti','pi','预算探针任务','ready',1,(SELECT id FROM roles LIMIT 1))", []).unwrap();
+            let now: i64 = c
+                .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            c.execute("INSERT INTO task_runs(id,task_id,status,started_at,tokens_in,tokens_out,cost_usd) VALUES('ri','ti','succeeded',?,100,50,0.6)", rusqlite::params![now]).unwrap();
+        }
+        // 全局预算：150 tokens 已用，限 200 未到 80% 阈值？150/200=75% 正常
+        eng.update_settings(&json!({"daily_budget_tokens":"200","daily_budget_cost_usd":"2"}))
+            .unwrap();
+        assert!(
+            eng.can_dispatch("ti").is_ok(),
+            "{:?}",
+            eng.can_dispatch("ti")
+        );
+        // 降到 150 → 熔断
+        eng.update_settings(&json!({"daily_budget_tokens":"150"}))
+            .unwrap();
+        let e = eng.can_dispatch("ti").unwrap_err();
+        assert!(e.contains("预算"), "实际：{e}");
+        let si = eng.settings_info();
+        assert_eq!(si["budget_paused"], json!(true));
+        // 放开全局，改项目费用预算 0.5 → 项目级熔断
+        eng.update_settings(&json!({"daily_budget_tokens":"0","daily_budget_cost_usd":"0"}))
+            .unwrap();
+        eng.set_project_budget(&json!({"project_id":"pi","tokens":"","cost":"0.5"}))
+            .unwrap();
+        let e = eng.can_dispatch("ti").unwrap_err();
+        assert!(e.contains("本项目费用预算"), "实际：{e}");
+        eng.set_project_budget(&json!({"project_id":"pi","tokens":"0","cost":"0"}))
+            .unwrap();
+        // 全局搜索
+        let r = eng.global_search("预算探针");
+        assert_eq!(r["tasks"].as_array().unwrap().len(), 1);
+        // 跨项目总览
+        let pf = eng.portfolio_overview();
+        assert_eq!(pf["projects"][0]["name"], json!("甲项目"));
+        assert!(pf["projects"][0]["today_tokens"].as_i64().unwrap() >= 150);
+        // 周报 + 导出
+        {
+            let c = eng.db.lock().unwrap();
+            let now: i64 = c
+                .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            c.execute(
+                "UPDATE tasks SET status='done', done_at=? WHERE id='ti'",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        }
+        let wr = eng.weekly_report();
+        assert!(wr["text"].as_str().unwrap().contains("预算探针任务"));
+        let ex = eng.export_weekly_report().unwrap();
+        assert!(std::path::Path::new(ex["path"].as_str().unwrap()).exists());
+        // 对端结果采纳
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute("INSERT INTO a2a_peers(id,name,url,token,created_at) VALUES('pe','B队','http://127.0.0.1:1','',1)", []).unwrap();
+            let rj = json!({"id":"r1","status":"done","handoff":{"summary_md":"对端做完了：改了 a.rs","files_json":["a.rs"],"tests_json":{"ok":true}}}).to_string();
+            c.execute("INSERT INTO task_delegations(task_id,peer_id,remote_task_id,remote_status,remote_json,created_at,updated_at) VALUES('ti','pe','r1','done',?,1,1)", rusqlite::params![rj]).unwrap();
+        }
+        let ad = eng.a2a_adopt("ti").unwrap();
+        assert_eq!(ad["adopted"], json!(true), "{ad}");
+        let dup = eng.a2a_adopt("ti").unwrap();
+        assert_eq!(dup["duplicate"], json!(true), "{dup}");
+        {
+            let c = eng.db.lock().unwrap();
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM handoffs WHERE task_id='ti' AND summary_md LIKE '%[对端采纳 B队]%对端做完了%'", [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }
