@@ -134,6 +134,9 @@ export function describeEvent(kind, payload) {
     case 'self_fix': return `验证未通过，自动自修第 ${p.round ?? 1}/${p.max ?? 3} 轮（exit ${p.exit ?? '?'}）`;
     case 'verify_start': return `开始验证：${p.cmd || '（无命令）'}`;
     case 'verify': return p.ok ? `验证通过（exit 0）` : `验证失败（exit ${p.exit}）：${String(p.output || '').slice(0, 200)}`;
+    case 'budget_warning': return `预算已用 80%：当前运行 ${p.tokens ?? 0} tokens`;
+    case 'budget_exceeded': return `超预算已终止：${p.reason || ''}`;
+    case 'ai_review': return `AI 预审（${p.verdict || '?'}）：${String(p.summary || '').slice(0, 180)}`;
     case 'handoff': return `交接包已生成（${p.files ?? 0} 个改动文件，摘要 ${p.summary_chars ?? 0} 字）`;
     case 'run_end': return `运行结束：${RUN_STATUS[p.status] || p.status}${p.reason ? ` · ${p.reason}` : ''}`;
     case 'accepted': return `验收通过${p.note ? `：${p.note}` : ''}`;

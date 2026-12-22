@@ -28,6 +28,9 @@ pub struct SessionInner {
     db: Arc<Mutex<Connection>>,
     app: Option<tauri::AppHandle>,
     child: Mutex<Option<Child>>,
+    /// 超预算原因（非空表示因预算被终止，EOF 时把原因回传给引擎）
+    budget_reason: Mutex<Option<String>>,
+    budget_warned: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -236,6 +239,8 @@ pub fn spawn(args: SpawnArgs) -> Result<CodexSession, String> {
         db: args.db.clone(),
         app: args.app.clone(),
         child: Mutex::new(Some(child)),
+        budget_reason: Mutex::new(None),
+        budget_warned: std::sync::atomic::AtomicBool::new(false),
     });
     {
         let dbc = args.db.lock().map_err(|_| "db lock")?;
@@ -416,6 +421,31 @@ fn read_loop(inner: Arc<SessionInner>, stdout: std::process::ChildStdout) {
                             "UPDATE task_runs SET tokens_in=?, tokens_out=?, tokens_cached=? WHERE id=?",
                             params![input, output, cached, inner.run_id],
                         );
+                        // 三级预算（任务 / 项目 / 每日）：80% 预警一次，超限终止本次运行
+                        let run_total: i64 = c
+                            .query_row("SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs WHERE id=?", params![inner.run_id], |r| r.get(0))
+                            .unwrap_or(0);
+                        let (hit, warn) = check_budgets(&c, &inner.task_id, run_total);
+                        if warn && !inner.budget_warned.swap(true, Ordering::SeqCst) {
+                            db::event(&c, Some(&inner.task_id), Some(&inner.run_id), "budget_warning", "system", json!({"tokens": run_total}));
+                            emit(&inner.app, json!({"type":"budget_warning","run_id":inner.run_id,"task_id":inner.task_id,"tokens":run_total}));
+                        }
+                        if let Some(reason) = hit {
+                            let mut g = inner.budget_reason.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(reason.clone());
+                                drop(g);
+                                db::event(&c, Some(&inner.task_id), Some(&inner.run_id), "budget_exceeded", "system", json!({"reason": reason, "tokens": run_total}));
+                                emit(&inner.app, json!({"type":"budget_exceeded","run_id":inner.run_id,"task_id":inner.task_id,"reason":reason}));
+                                // 直接终止 app-server；读线程 EOF 后把预算原因作为失败原因回传
+                                if let Ok(mut ch) = inner.child.lock() {
+                                    if let Some(mut p) = ch.take() {
+                                        let _ = p.kill();
+                                        let _ = p.wait();
+                                    }
+                                }
+                            }
+                        }
                     }
                     if p.get("turnId")
                         .and_then(|v| v.as_str())
@@ -488,7 +518,13 @@ fn read_loop(inner: Arc<SessionInner>, stdout: std::process::ChildStdout) {
         }
     }
     // 进程结束或 EOF
-    fail_all(&inner, "app-server 连接已断开");
+    let reason = inner
+        .budget_reason
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "app-server 连接已断开".to_string());
+    fail_all(&inner, &reason);
 }
 
 fn fail_all(inner: &Arc<SessionInner>, reason: &str) {
@@ -782,4 +818,58 @@ impl CodexSession {
             }
         }
     }
+}
+
+
+/// 三级预算检查：返回 (超限原因, 是否达到 80% 预警线)
+fn check_budgets(c: &Connection, task_id: &str, run_total: i64) -> (Option<String>, bool) {
+    let task_budget: i64 = c
+        .query_row("SELECT COALESCE(budget_tokens,0) FROM tasks WHERE id=?", params![task_id], |r| r.get(0))
+        .unwrap_or(0);
+    if task_budget > 0 {
+        if run_total >= task_budget {
+            return (Some(format!("任务超预算：本次运行已用 {run_total} tokens，超过任务预算 {task_budget}")), true);
+        }
+        if run_total * 100 >= task_budget * 80 && run_total * 100 < task_budget * 100 {
+            let warn = true;
+            // 仍有项目/每日级要检查，下面合并判断
+            let (p, _) = project_and_daily(c, task_id);
+            return (p, warn);
+        }
+    }
+    project_and_daily(c, task_id)
+}
+
+fn project_and_daily(c: &Connection, task_id: &str) -> (Option<String>, bool) {
+    let (project_budget, daily_budget): (i64, i64) = c
+        .query_row(
+            "SELECT COALESCE(p.budget_tokens,0), COALESCE((SELECT CAST(TRIM(value_json,'\"') AS INTEGER) FROM settings WHERE key='daily_budget_tokens'),0) FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=?",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    if project_budget > 0 {
+        let used: i64 = c
+            .query_row("SELECT COALESCE(SUM(r.tokens_in+r.tokens_out),0) FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE t.project_id=(SELECT project_id FROM tasks WHERE id=?)", params![task_id], |r| r.get(0))
+            .unwrap_or(0);
+        if used >= project_budget {
+            return (Some(format!("项目超预算：项目累计已用 {used} tokens，超过项目预算 {project_budget}")), true);
+        }
+        if used * 100 >= project_budget * 80 {
+            return (None, true);
+        }
+    }
+    if daily_budget > 0 {
+        let day_start = now() - (now() % 86400);
+        let used: i64 = c
+            .query_row("SELECT COALESCE(SUM(tokens_in+tokens_out),0) FROM task_runs WHERE COALESCE(started_at,0) >= ?", params![day_start], |r| r.get(0))
+            .unwrap_or(0);
+        if used >= daily_budget {
+            return (Some(format!("今日预算用完：今日已用 {used} tokens，超过每日预算 {daily_budget}（次日自动恢复）")), true);
+        }
+        if used * 100 >= daily_budget * 80 {
+            return (None, true);
+        }
+    }
+    (None, false)
 }

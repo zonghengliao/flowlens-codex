@@ -67,6 +67,21 @@ fn task_events(state: State<Engine>, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn task_diff(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    Ok(state.task_diff(&s(&payload, "task_id")))
+}
+
+#[tauri::command]
+fn pre_review(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    state.pre_review(&s(&payload, "task_id"))
+}
+
+#[tauri::command]
+fn merge_similar_memories(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    Ok(state.merge_similar_candidates(&s(&payload, "project_id")))
+}
+
+#[tauri::command]
 fn dispatch_task(state: State<Engine>, payload: Value) -> Result<Value, String> {
     let run_id = state.dispatch(&s(&payload, "task_id"))?;
     Ok(json!({"run_id": run_id}))
@@ -358,6 +373,9 @@ pub fn run() {
             task_detail,
             task_events,
             dispatch_task,
+            task_diff,
+            pre_review,
+            merge_similar_memories,
             interrupt_run,
             approve_approval,
             review_task,
@@ -588,6 +606,32 @@ mod tests {
             .unwrap();
         let det = eng.task_detail(t["id"].as_str().unwrap()).unwrap();
         assert_eq!(det["task"]["status"], "done");
+        // A4：验收通过自动生成记忆候选（去重：重复验收不产生第二条）
+        assert!(det["artifacts"].is_array());
+        let tid = t["id"].as_str().unwrap();
+        let n: i64 = eng
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE key=?",
+                rusqlite::params![format!("task:{tid}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let _ = eng.review_task(tid, true, "again");
+        let n2: i64 = eng
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE key=?",
+                rusqlite::params![format!("task:{tid}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n2, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -142,6 +142,14 @@ fn emit(app: &Option<tauri::AppHandle>, payload: Value) {
     }
 }
 
+fn short_hash(s: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.trim().hash(&mut h);
+    format!("{:x}", h.finish())
+}
+
 fn short(id: &str) -> String {
     // worktree 目录名用完整 id（≤20 字符）；截到 14 会把序号/pid 位截掉，同秒建的任务会共用一个目录
     id.chars().take(20).collect()
@@ -1597,6 +1605,8 @@ impl Engine {
                 tail,
                 attempt
             );
+            // 记录基线提交（diff 审阅用）：worktree 创建前仓库 HEAD
+            let base_commit = git_out(Path::new(&repo), &["rev-parse", "HEAD"]).unwrap_or_default();
             // worktree：已存在则复用（同一任务重派），否则新建
             if !wt.join(".git").exists() {
                 if let Some(parent) = wt.parent() {
@@ -1657,8 +1667,8 @@ impl Engine {
                 json!({"attempt": attempt, "branch": branch, "worktree": wt.to_string_lossy(), "role": role["name"]}),
             );
             c.execute(
-                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,context_pack_id,provider,owner_pid) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                params![run_id, task_id, attempt, "app-server", wt.to_string_lossy().to_string(), branch, "starting", now(), pack_id, "codex", std::process::id() as i64],
+                "INSERT INTO task_runs(id,task_id,attempt,engine,worktree,branch,status,started_at,context_pack_id,provider,owner_pid,base_commit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![run_id, task_id, attempt, "app-server", wt.to_string_lossy().to_string(), branch, "starting", now(), pack_id, "codex", std::process::id() as i64, base_commit],
             ).map_err(|e| format!("写入 run 失败: {e}"))?;
             c.execute("UPDATE tasks SET status='running', started_at=?, updated_at=?, blocker_reason=NULL WHERE id=?", params![now(), now(), task_id]).ok();
             (pre, attempt, run_id, wt, branch, prompt, dev, pack_id)
@@ -2024,37 +2034,75 @@ impl Engine {
         verify: Value,
     ) -> String {
         let c = self.db.lock().unwrap();
-        let files = git_out(wt, &["status", "--porcelain"])
-            .map(|s| {
-                s.lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    // 去掉 git status 的状态码（如 "?? hi.txt" → "hi.txt"），交接包里只留文件名
-                    .map(|l| l.get(3..).unwrap_or(&l).trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-            })
+        let project_id: String = c
+            .query_row("SELECT project_id FROM tasks WHERE id=?", params![task_id], |r| r.get(0))
             .unwrap_or_default();
+        let base: String = c
+            .query_row("SELECT COALESCE(base_commit,'') FROM task_runs WHERE id=?", params![run_id], |r| r.get(0))
+            .unwrap_or_default();
+        let head = git_out(wt, &["rev-parse", "HEAD"]).unwrap_or_default().trim().to_string();
+        let num_args: Vec<&str> = if base.is_empty() { vec!["diff", "--numstat", "HEAD"] } else { vec!["diff", "--numstat", &base, "HEAD"] };
+        let mut stat_files: Vec<Value> = Vec::new();
+        let mut added_total: i64 = 0;
+        let mut deleted_total: i64 = 0;
+        if let Some(out) = git_out(wt, &num_args) {
+            for line in out.lines() {
+                let mut it = line.split('\t');
+                let a = it.next().unwrap_or("").trim().to_string();
+                let d = it.next().unwrap_or("").trim().to_string();
+                let path = it.next().unwrap_or("").trim().to_string();
+                if path.is_empty() { continue; }
+                let added = a.parse::<i64>().unwrap_or(0);
+                let deleted = d.parse::<i64>().unwrap_or(0);
+                added_total += added;
+                deleted_total += deleted;
+                stat_files.push(json!({"path": path, "added": added, "deleted": deleted}));
+            }
+        }
+        let patch_args: Vec<&str> = if base.is_empty() { vec!["diff", "--no-color", "--unified=3", "HEAD"] } else { vec!["diff", "--no-color", "--unified=3", &base, "HEAD"] };
+        let patch_full = git_out(wt, &patch_args).unwrap_or_default();
+        let patch: String = patch_full.chars().take(200_000).collect();
+        let mut files: Vec<String> = stat_files.iter().filter_map(|f| f["path"].as_str().map(|x| x.to_string())).collect();
+        if files.is_empty() {
+            files = git_out(wt, &["status", "--porcelain"])
+                .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| l.get(3..).unwrap_or(&l).trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>())
+                .unwrap_or_default();
+        }
+        let diff_meta = json!({"base": base, "head": head, "files": stat_files, "added": added_total, "deleted": deleted_total, "patch": patch, "truncated": patch_full.chars().count() > 200_000});
+        if !patch.is_empty() || !stat_files.is_empty() {
+            let _ = c.execute(
+                "INSERT INTO artifacts(id,project_id,task_id,run_id,kind,title,path_or_url,meta_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![new_id("art"), project_id, task_id, run_id, "diff", "变更 diff", format!("run:{run_id}"), diff_meta.to_string(), now()],
+            );
+        }
         let hid = new_id("hnd");
-        let tokens: i64 = c
-            .query_row(
-                "SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs WHERE id=?",
-                params![run_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let tokens: i64 = c.query_row("SELECT COALESCE(tokens_in,0)+COALESCE(tokens_out,0) FROM task_runs WHERE id=?", params![run_id], |r| r.get(0)).unwrap_or(0);
         let _ = c.execute(
             "INSERT INTO handoffs(id,task_id,run_id,files_json,tests_json,summary_md,context_tokens,created_at) VALUES(?,?,?,?,?,?,?,?)",
             params![hid, task_id, run_id, json!(files).to_string(), verify.to_string(), trim_text(final_text, 8000), tokens, now()],
         );
-        db::event(
-            &c,
-            Some(task_id),
-            Some(run_id),
-            "handoff",
-            "system",
-            json!({"id": hid, "files": files.len(), "summary_chars": final_text.chars().count()}),
-        );
+        db::event(&c, Some(task_id), Some(run_id), "handoff", "system", json!({"id": hid, "files": files.len(), "summary_chars": final_text.chars().count(), "diff_files": stat_files.len(), "added": added_total, "deleted": deleted_total}));
+        // 规则抽取：从结果文本里抓「约定/规则/坑/注意/教训/经验/结论：」开头的行，写成记忆候选（去重）
+        let mut extracted = 0;
+        for line in final_text.lines() {
+            if extracted >= 3 { break; }
+            let l = line.trim().trim_start_matches(['-', '*', ' ']).trim();
+            let Some((tag, rest)) = l.split_once(['：', ':']) else { continue };
+            let tag = tag.trim();
+            if !["约定", "规则", "坑", "注意", "教训", "经验", "结论"].contains(&tag) { continue; }
+            let content = rest.trim();
+            if content.chars().count() < 6 || content.chars().count() > 300 { continue; }
+            let key = format!("auto:{}", short_hash(content));
+            let exists: i64 = c.query_row("SELECT COUNT(*) FROM memories WHERE key=? AND scope_id=?", params![key, project_id], |r| r.get(0)).unwrap_or(0);
+            if exists > 0 { continue; }
+            let title: String = format!("{}：{}", tag, content.chars().take(30).collect::<String>());
+            let kind = if ["坑", "注意", "教训"].contains(&tag) { "pitfall" } else { "fact" };
+            let _ = c.execute(
+                "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,source_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![new_id("mem"), "project", project_id, kind, key, title, content, "candidate", 0.55, json!([{"kind":"handoff","task_id":task_id,"run_id":run_id}]).to_string(), run_id, now(), now()],
+            );
+            extracted += 1;
+        }
         hid
     }
 
@@ -2377,6 +2425,17 @@ impl Engine {
             json!({"type":"task_status","task_id":task_id,"status":new_task_status,"blocker_reason":blocker,"run_id":run_id,"run_status":run_status}),
         );
         if to_review {
+            let auto_review = {
+                let c = self.db.lock().unwrap();
+                get_setting_raw(&c, "auto_pre_review").map(|v| v == "true").unwrap_or(false)
+            };
+            if auto_review {
+                let eng = self.clone();
+                let tid = task_id.to_string();
+                std::thread::spawn(move || {
+                    let _ = eng.pre_review(&tid);
+                });
+            }
             self.maybe_auto_dispatch(&project_id);
         }
     }
@@ -2709,6 +2768,7 @@ impl Engine {
                 task_id,
                 ev,
             );
+            create_review_memory(&c, task_id, true, note);
         } else if note.trim().is_empty() {
             return Err("打回必须写原因".into());
         } else {
@@ -2726,6 +2786,7 @@ impl Engine {
                 json!({"note": note}),
             );
             db::audit(&c, "human", "task_reject", task_id, json!({"note": note}));
+            create_review_memory(&c, task_id, false, note);
         }
         Ok(())
     }
@@ -2867,6 +2928,78 @@ impl Engine {
 
     // ---------- 详情 ----------
 
+    /// 任务最近一次运行的变更 diff（从 artifacts 取）
+    pub fn task_diff(&self, task_id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let row = c.query_row(
+            "SELECT id,run_id,meta_json,created_at FROM artifacts WHERE task_id=? AND kind='diff' ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![task_id],
+            |r| Ok(json!({"id": db::row_str(r,0), "run_id": db::row_str(r,1), "meta": db::row_json(r,2, json!({})), "created_at": r.get::<_, i64>(3).unwrap_or(0)})),
+        ).ok();
+        json!({"task_id": task_id, "diff": row})
+    }
+
+    /// AI 预审：只读沙箱跑一次 codex，对照验收标准审查最近一次 diff 与交接包，输出逐条意见
+    pub fn pre_review(&self, task_id: &str) -> Result<Value, String> {
+        let (title, spec, acceptance, project_id) = {
+            let c = self.db.lock().unwrap();
+            c.query_row(
+                "SELECT title, COALESCE(spec_md,''), COALESCE(acceptance_json,'[]'), project_id FROM tasks WHERE id=? AND deleted_at IS NULL",
+                params![task_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+            ).map_err(|_| "任务不存在".to_string())?
+        };
+        let detail = self.task_detail(task_id)?;
+        let handoff = detail["handoffs"].as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+        let diff = detail["artifacts"].as_array().and_then(|a| a.iter().find(|x| x["kind"] == "diff")).cloned().unwrap_or(Value::Null);
+        let patch = diff["meta"]["patch"].as_str().unwrap_or("").to_string();
+        let stat = diff["meta"]["files"].clone();
+        let repo = {
+            let c = self.db.lock().unwrap();
+            c.query_row("SELECT repo_path FROM projects WHERE id=?", params![project_id], |r| r.get::<_, String>(0)).unwrap_or_default()
+        };
+        let cwd = if !repo.is_empty() && Path::new(&repo).is_dir() { PathBuf::from(repo) } else { db::data_dir() };
+        let mut prompt = String::new();
+        prompt.push_str("你是严格的代码审查者。请只读审查下面这个任务的改动，对照验收标准找问题。\n");
+        prompt.push_str("不要修改任何文件。只输出一个 json 对象，不要 markdown 代码围栏，格式：\n");
+        prompt.push_str("{\"summary\":\"一句话结论\",\"verdict\":\"pass|warn|fail\",\"issues\":[{\"severity\":\"high|medium|low\",\"file\":\"路径\",\"message\":\"问题\",\"suggestion\":\"建议\"}]}\n");
+        prompt.push_str(&format!("任务：{title}\n\n## 任务说明\n{}\n\n## 验收标准\n{}\n\n", trim_text(&spec, 3000), trim_text(&acceptance, 1500)));
+        prompt.push_str(&format!("## 交接摘要\n{}\n\n", handoff["summary_md"].as_str().unwrap_or("").chars().take(2500).collect::<String>()));
+        prompt.push_str(&format!("## 变更文件统计\n{}\n\n## Diff\n{}\n", stat, patch.chars().take(30000).collect::<String>()));
+        let (bin, extra) = self.codex_launch();
+        let out = codex::exec_once(&bin, &extra, &cwd, &prompt, Duration::from_secs(300))?;
+        let parsed = parse_review_json(&out).unwrap_or_else(|| json!({"summary": trim_text(out.trim(), 1200), "verdict": "warn", "issues": []}));
+        let c = self.db.lock().unwrap();
+        let aid = new_id("art");
+        c.execute(
+            "INSERT INTO artifacts(id,project_id,task_id,run_id,kind,title,path_or_url,meta_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![aid, project_id, task_id, rusqlite::types::Null, "ai_review", "AI 预审", "", parsed.to_string(), now()],
+        ).ok();
+        db::event(&c, Some(task_id), None, "ai_review", "agent", parsed.clone());
+        Ok(json!({"artifact_id": aid, "review": parsed}))
+    }
+
+    /// 合并相似候选：标题相同的候选只保留置信度最高的那条，其余标 rejected
+    pub fn merge_similar_candidates(&self, project_id: &str) -> Value {
+        let c = self.db.lock().unwrap();
+        let mut merged = 0;
+        let rows: Vec<(String, String)> = c
+            .prepare("SELECT id, title FROM memories WHERE scope_id=? AND status='candidate' ORDER BY confidence DESC, created_at ASC")
+            .and_then(|mut st| st.query_map(params![project_id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        let mut seen: Vec<String> = Vec::new();
+        for (id, title) in rows {
+            let norm: String = title.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+            if seen.contains(&norm) {
+                let _ = c.execute("UPDATE memories SET status='rejected', updated_at=? WHERE id=?", params![now(), id]);
+                merged += 1;
+            } else {
+                seen.push(norm);
+            }
+        }
+        json!({"merged": merged})
+    }
+
     pub fn task_detail(&self, task_id: &str) -> Result<Value, String> {
         let c = self.db.lock().unwrap();
         let task: Value = c
@@ -2906,6 +3039,11 @@ impl Engine {
             let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "title": db::row_str(r,1), "status": db::row_str(r,2)}))).map_err(|e| e.to_string())?;
             it.flatten().collect()
         };
+        let artifacts: Vec<Value> = {
+            let mut st = c.prepare("SELECT id,run_id,kind,title,meta_json,created_at FROM artifacts WHERE task_id=? ORDER BY created_at DESC, id DESC LIMIT 12").map_err(|e| e.to_string())?;
+            let it = st.query_map(params![task_id], |r| Ok(json!({"id": db::row_str(r,0), "run_id": db::row_str(r,1), "kind": db::row_str(r,2), "title": db::row_str(r,3), "meta": db::row_json(r,4, json!({})), "created_at": r.get::<_, i64>(5).unwrap_or(0)}))).map_err(|e| e.to_string())?;
+            it.flatten().collect()
+        };
         let events_total: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM task_events WHERE task_id=?",
@@ -2914,7 +3052,7 @@ impl Engine {
             )
             .unwrap_or(0);
         Ok(
-            json!({"task": task, "runs": runs, "events": events, "events_total": events_total, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children}),
+            json!({"task": task, "runs": runs, "events": events, "events_total": events_total, "handoffs": handoffs, "approvals": approvals, "context_packs": packs, "children": children, "artifacts": artifacts}),
         )
     }
 
@@ -3220,6 +3358,47 @@ impl Engine {
 /// 从模型回复里提取 ```flc-tasks 代码块：返回（去掉代码块后的正文, 任务提案列表）。
 /// 代码块不存在或 JSON 坏了都不报错——正文原样保留，提案为空，避免把用户的对话搞丢。
 /// 归一记忆类型（中文也认）
+fn get_setting_raw(c: &Connection, key: &str) -> Option<String> {
+    crate::db::get_setting(c, key).map(|x| x.trim().trim_matches('"').to_string())
+}
+
+/// 从 AI 预审输出里解析 JSON（容忍 ```json 围栏与前后废话）
+fn parse_review_json(out: &str) -> Option<Value> {
+    let t = out.trim();
+    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    let t = t.trim_end().strip_suffix("```").unwrap_or(t).trim();
+    let start = t.find('{')?;
+    let end = t.rfind('}')?;
+    if end <= start { return None; }
+    let v: Value = serde_json::from_str(&t[start..=end]).ok()?;
+    if v.get("issues").is_none() && v.get("summary").is_none() { return None; }
+    Some(json!({
+        "summary": v["summary"].as_str().unwrap_or(""),
+        "verdict": v["verdict"].as_str().unwrap_or("warn"),
+        "issues": v["issues"].as_array().cloned().unwrap_or_default(),
+    }))
+}
+
+/// 验收通过/打回时自动写一条记忆候选（同一任务只写一次，重复验收不产生重复候选）
+fn create_review_memory(c: &Connection, task_id: &str, pass: bool, note: &str) {
+    let row: Option<(String, String, String)> = c
+        .query_row("SELECT title, project_id, (SELECT COALESCE(summary_md,'') FROM handoffs h WHERE h.task_id=tasks.id ORDER BY created_at DESC LIMIT 1) FROM tasks WHERE id=?", params![task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))
+        .ok();
+    let Some((title, project_id, summary)) = row else { return };
+    let key = format!("task:{}", task_id);
+    let exists: i64 = c.query_row("SELECT COUNT(*) FROM memories WHERE key=? AND scope_id=?", params![key, project_id], |r| r.get(0)).unwrap_or(0);
+    if exists > 0 { return; }
+    let (kind, mtitle, content) = if pass {
+        ("fact", format!("验收结论：{title}"), format!("任务「{title}」验收通过。{} {}", if note.trim().is_empty() { "" } else { note.trim() }, trim_text(&summary, 400)))
+    } else {
+        ("pitfall", format!("坑：{title} 验收未通过"), format!("任务「{title}」验收被打回：{}。{}", note.trim(), trim_text(&summary, 300)))
+    };
+    let _ = c.execute(
+        "INSERT INTO memories(id,scope,scope_id,kind,key,title,content,status,confidence,evidence_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![new_id("mem"), "project", project_id, kind, key, mtitle, content.trim(), "candidate", 0.7, json!([{"kind":"review","task_id":task_id,"pass":pass}]).to_string(), now(), now()],
+    );
+}
+
 pub fn normalize_mem_kind(k: &str) -> &'static str {
     match k.trim() {
         "pitfall" | "坑点" | "坑" => "pitfall",
@@ -3551,6 +3730,12 @@ fn normalize_proposals(v: &Value) -> Vec<Value> {
 }
 
 impl Engine {
+    fn today_tokens(&self) -> i64 {
+        let day_start = now() - (now() % 86400);
+        let c = self.db.lock().unwrap();
+        c.query_row("SELECT COALESCE(SUM(tokens_in+tokens_out),0) FROM task_runs WHERE COALESCE(started_at,0) >= ?", params![day_start], |r| r.get(0)).unwrap_or(0)
+    }
+
     pub fn auto_dispatch(&self) -> bool {
         let c = self.db.lock().unwrap();
         get_setting(&c, "auto_dispatch")
@@ -3659,6 +3844,9 @@ impl Engine {
             "codex_args_env": std::env::var("FLC_CODEX_ARGS").unwrap_or_default(),
             "wip_limit": WIP_LIMIT,
             "auto_dispatch": auto,
+            "daily_budget_tokens": get_setting_raw(&self.db.lock().unwrap(), "daily_budget_tokens").unwrap_or_default(),
+            "auto_pre_review": get_setting_raw(&self.db.lock().unwrap(), "auto_pre_review").unwrap_or_default(),
+            "today_tokens": self.today_tokens(),
             "backups": self.list_backups(),
             "auto_approve_rules": self.auto_approve_rules_text(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -3702,7 +3890,7 @@ impl Engine {
                 restart_required = cd != db::data_dir();
             }
             let now_t = now();
-            for key in ["codex_bin", "codex_args"] {
+            for key in ["codex_bin", "codex_args", "daily_budget_tokens", "auto_pre_review", "webhook_url"] {
                 if let Some(v) = p.get(key).and_then(|x| x.as_str()) {
                     let t = v.trim();
                     if t.is_empty() {

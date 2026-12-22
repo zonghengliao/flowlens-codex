@@ -245,6 +245,28 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE tasks ADD COLUMN archived_at INTEGER", [])
             .map_err(|e| format!("升级任务表失败: {e}"))?;
     }
+    // 旧库升级：运行基线提交（用于 diff 审阅）、项目预算
+    let adds: [(&str, &str, &str); 2] = [
+        ("task_runs", "base_commit", "ALTER TABLE task_runs ADD COLUMN base_commit TEXT"),
+        ("projects", "budget_tokens", "ALTER TABLE projects ADD COLUMN budget_tokens INTEGER"),
+    ];
+    for (tbl, col, ddl) in adds {
+        let has = conn
+            .prepare(&format!("PRAGMA table_info({tbl})"))
+            .and_then(|mut st| {
+                let v: Vec<String> = st
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .flatten()
+                    .collect();
+                Ok(v)
+            })
+            .map(|v| v.iter().any(|c| c == col))
+            .unwrap_or(true);
+        if !has {
+            conn.execute(ddl, [])
+                .map_err(|e| format!("升级 {tbl} 失败: {e}"))?;
+        }
+    }
     Ok(())
 }
 

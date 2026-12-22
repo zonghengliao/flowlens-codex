@@ -845,3 +845,15 @@ details .prose { margin-top: 8px; background: var(--well); border-radius: 14px; 
 .tpl-title { font-size: 12.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tpl-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .tpl-acts { display: flex; gap: 6px; flex: none; }
+
+
+/* A1 diff / A2 预审 */
+.diff-files { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+.diff-files .d-add { color:#3fb46b; } .diff-files .d-del { color:#e06a6a; }
+.diff-view { border:1px solid var(--border); border-radius:8px; overflow:auto; max-height:420px; background:rgba(127,127,127,.05); font-size:11.5px; line-height:1.5; }
+.diff-view .dl { padding:0 8px; white-space:pre; }
+.diff-view .dl.add { background:rgba(63,180,107,.14); color:inherit; }
+.diff-view .dl.del { background:rgba(224,106,106,.16); color:inherit; }
+.diff-view .dl.meta { color:var(--muted); }
+.issue { padding:6px 0; border-top:1px dashed var(--border); font-size:12.5px; }
+.issue:first-child { border-top:0; }

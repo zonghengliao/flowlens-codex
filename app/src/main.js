@@ -833,7 +833,8 @@ function renderDrawer() {
     acts += `<button class="btn primary sm" data-act="reopen-task" data-id="${esc(t.id)}">${IC.back || IC.send} 移回待办</button><button class="btn ghost sm" data-act="dispatch" data-id="${esc(t.id)}">${IC.send} 重新派发</button>`;
   }
   if (st === 'running' && activeRun) acts += `<button class="btn danger sm" data-act="interrupt" data-run="${esc(activeRun.id)}">${IC.stop} 中断运行</button>`;
-  if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button>`;
+  if (st === 'review') acts += `<button class="btn good sm" data-act="accept" data-id="${esc(t.id)}">${IC.check} 验收通过</button><button class="btn danger sm" data-act="reject" data-id="${esc(t.id)}">${IC.x} 打回</button><button class="btn ghost sm" data-act="ai-review" data-id="${esc(t.id)}">AI 预审</button>`;
+  acts += `<button class="btn ghost sm" data-act="copy-summary" data-id="${esc(t.id)}">复制摘要</button>`;
   acts += `<button class="btn ghost sm" data-act="export-task" data-id="${esc(t.id)}">${IC.file || IC.download || ''} 导出 .md</button>`;
   if (st !== 'running') acts += `<button class="btn ghost sm" data-act="edit-task" data-id="${esc(t.id)}">${IC.edit || ''} 编辑</button>`;
   acts += `<button class="btn ghost sm" data-act="clone-task" data-id="${esc(t.id)}">复制</button>`;
@@ -893,7 +894,43 @@ function drawerHandoffs(d) {
     ${(h.files || []).length ? `<div class="sect" style="margin-top:10px"><h4>改动文件</h4><div class="box prose mono">${esc(h.files.join('\n'))}</div></div>` : ''}
     ${h.tests && h.tests.cmd ? `<div class="sect" style="margin-top:10px"><h4>验证结果</h4><div class="box"><span class="chip ${h.tests.ok ? 'lime' : 'red'}">${h.tests.ok ? '通过' : `失败 exit ${h.tests.exit}`}</span> <span style="font-family:var(--mono);font-size:11.5px;color:var(--fg-2)">${esc(h.tests.cmd)}</span><div class="prose mono" style="margin-top:8px;font-size:11.5px;color:var(--fg-2)">${esc((h.tests.output || '').slice(-800))}</div></div></div>` : ''}
     <div style="margin-top:10px"><button class="btn sm" data-act="handoff-to-memory" data-id="${esc(h.id)}">${IC.brain} 存为记忆候选</button></div>
-  </div>`).join('');
+  </div>`).join('') + drawerDiffAndReview(d);
+}
+
+function diffLineClass(l) {
+  if (l.startsWith('+++') || l.startsWith('---') || l.startsWith('@@')) return 'meta';
+  if (l.startsWith('+')) return 'add';
+  if (l.startsWith('-')) return 'del';
+  return '';
+}
+
+function drawerDiffAndReview(d) {
+  const diffs = (d.artifacts || []).filter((a) => a.kind === 'diff');
+  const reviews = (d.artifacts || []).filter((a) => a.kind === 'ai_review');
+  const diff = diffs[0];
+  let html = '';
+  if (diff) {
+    const m = diff.meta || {};
+    const files = m.files || [];
+    const patch = m.patch || '';
+    const lines = patch.split('\n').slice(0, 400);
+    html += `<div class="sect"><h4>变更 diff · +${m.added || 0} −${m.deleted || 0} · ${files.length} 个文件</h4>
+      <div class="diff-files">${files.map((f) => `<span class="chip mono">${esc(f.path)} <span class="d-add">+${f.added}</span> <span class="d-del">−${f.deleted}</span></span>`).join('') || '<span class="page-sub">无文件</span>'}</div>
+      ${patch ? `<div class="diff-view mono">${lines.map((l) => `<div class="dl ${diffLineClass(l)}">${esc(l)}</div>`).join('')}${m.truncated || patch.split('\n').length > 400 ? '<div class="dl meta">…（已截断）</div>' : ''}</div>` : '<div class="page-sub">本次运行没有可显示的 diff</div>'}</div>`;
+  } else if ((d.artifacts || []).length || d.runs.length) {
+    html += '<div class="sect"><h4>变更 diff</h4><div class="page-sub">这次运行没有产生代码改动。</div></div>';
+  }
+  if (reviews.length) {
+    const v = reviews[0].meta || {};
+    const verdict = v.verdict === 'pass' ? 'lime' : v.verdict === 'fail' ? 'red' : 'amber';
+    html += `<div class="sect"><h4>AI 预审 <span class="chip ${verdict}">${esc(v.verdict || '')}</span></h4>
+      <div class="box"><div class="prose">${esc(v.summary || '')}</div>
+      ${(v.issues || []).length ? `<div style="margin-top:8px">${v.issues.map((it) => `<div class="issue"><span class="chip ${it.severity === 'high' ? 'red' : it.severity === 'medium' ? 'amber' : ''}">${esc(it.severity || '')}</span> <b class="mono">${esc(it.file || '')}</b> ${esc(it.message || '')}${it.suggestion ? `<div class="page-sub" style="margin-top:2px">建议：${esc(it.suggestion)}</div>` : ''}</div>`).join('')}</div>` : '<div class="page-sub" style="margin-top:6px">没有问题意见</div>'}</div>
+      <div style="margin-top:8px"><button class="btn sm" data-act="ai-review" data-id="${esc(d.task.id)}">重新预审</button></div></div>`;
+  } else {
+    html += `<div class="sect"><h4>AI 预审</h4><div class="flex" style="gap:8px;align-items:center"><span class="page-sub">让只读沙箱里的 AI 对照验收标准审一遍改动。</span><button class="btn sm" data-act="ai-review" data-id="${esc(d.task.id)}">开始预审</button></div></div>`;
+  }
+  return html;
 }
 
 function drawerApprovals(d) {
@@ -1118,7 +1155,7 @@ async function submitForm(form) {
   } else if (f === 'chat') {
     await sendChat();
   } else if (f === 'settings') {
-    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args') };
+    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false' };
     try {
       const r = await inv('update_settings', payload);
       S.settings = await inv('settings_info');
@@ -1306,6 +1343,26 @@ async function act(name, el, ev) {
     }
     case 'close-drawer': S.drawerId = null; S.detail = null; renderDrawer(); break;
     case 'drawer-tab': S.drawerTab = el.dataset.tab; renderDrawer(); break;
+    case 'ai-review': {
+      if (S.reviewing) break;
+      S.reviewing = true; toast('AI 预审进行中…', 'ok');
+      try {
+        await inv('pre_review', { task_id: id });
+        S.detail = await inv('task_detail', { task_id: S.drawerId });
+        renderDrawer(); toast('AI 预审完成', 'ok');
+      } catch (e) { toast(String(e.message || e), 'err'); }
+      S.reviewing = false; break;
+    }
+    case 'copy-summary': {
+      try {
+        const q = await inv('task_detail', { task_id: id });
+        const t2 = q.task; const h = (q.handoffs || [])[0];
+        const md = `# ${t2.title}\n\n状态：${t2.status}\n验收标准：\n${(t2.acceptance || []).map((x) => '- ' + x).join('\n')}\n\n## 交接摘要\n${h ? h.summary_md : ''}\n\n改动文件：\n${h ? (h.files || []).join('\n') : ''}\n`;
+        await navigator.clipboard.writeText(md);
+        toast('摘要已复制', 'ok');
+      } catch (e) { toast('复制失败：' + (e.message || e), 'err'); }
+      break;
+    }
     case 'dispatch': {
       el.disabled = true;
       try { await inv('dispatch_task', { task_id: id }); toast('已派发', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); el.disabled = false; }
@@ -1650,6 +1707,17 @@ function renderSettings() {
           ${metaitem('当前生效参数', st.codex_args)}
           ${metaitem('参数来源', argsSrc)}
         </div>
+        <div class="set-foot"><span class="grow"></span><button class="btn primary" type="submit">保存设置</button></div>
+      </div>
+
+      <div class="set-card">
+        <h3>预算与预审</h3>
+        <div class="set-desc">每日 token 上限（所有项目合计，UTC 零点重置；0 = 不限制）。任务/项目级可在任务与项目里单独设。到 80% 预警一次，超限自动终止本次运行并阻塞。</div>
+        <div class="set-grid" style="margin-top:12px">
+          <div class="field"><label>每日 token 预算</label><input class="inp mono" name="daily_budget_tokens" value="${esc(st.daily_budget_tokens || '')}" placeholder="0" /></div>
+          <div class="field"><label>今日已用</label><div class="path-box">${fmtNum(st.today_tokens || 0)} tokens</div></div>
+        </div>
+        <label class="check-line" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" name="auto_pre_review" ${st.auto_pre_review === 'true' ? 'checked' : ''}/> 进入待验收时自动跑 AI 预审</label>
         <div class="set-foot"><span class="grow"></span><button class="btn primary" type="submit">保存设置</button></div>
       </div>
     </form>
