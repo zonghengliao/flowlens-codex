@@ -236,7 +236,14 @@ fn portfolio_overview(state: State<Engine>) -> Value {
 
 #[tauri::command]
 fn weekly_report(state: State<Engine>) -> Value {
-    state.weekly_report()
+    state.weekly_report_with_ai()
+}
+
+#[tauri::command]
+fn answer_question(state: State<Engine>, payload: Value) -> Result<Value, String> {
+    let answers = payload.get("answers").cloned().unwrap_or_else(|| json!({}));
+    state.answer_question(&s(&payload, "approval_id"), &answers)?;
+    Ok(json!({"ok": true}))
 }
 
 #[tauri::command]
@@ -709,6 +716,7 @@ pub fn run() {
             merge_similar_memories,
             interrupt_run,
             approve_approval,
+            answer_question,
             review_task,
             cancel_task,
             archive_task,
@@ -2187,6 +2195,42 @@ mod tests {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM handoffs WHERE task_id='ti' AND summary_md LIKE '%[对端采纳 B队]%对端做完了%'", [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn j_schedules_period_and_question_guard() {
+        let _g = serial();
+        let (eng, dir) = mem_engine();
+        {
+            let c = eng.db.lock().unwrap();
+            c.execute("INSERT INTO projects(id,name,repo_path,default_branch,created_at,updated_at) VALUES('p1','proj','/tmp','main',1,1)", []).unwrap();
+        }
+        let w = eng.upsert_schedule(&json!({"project_id":"p1","kind":"daily_report","time_of_day":"09:30","period":"weekly","weekday":5})).unwrap();
+        let id = w["id"].as_str().unwrap().to_string();
+        let row = |id: &str, eng: &Engine| {
+            eng.list_schedules("p1")
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let w = row(&id, &eng);
+        assert_eq!(w["period"], "weekly");
+        assert_eq!(w["weekday"], 5);
+        // 只切 enabled 不清掉周周期
+        eng.upsert_schedule(&json!({"id":id,"project_id":"p1","kind":"daily_report","time_of_day":"09:30","enabled":false})).unwrap();
+        let toggled = row(&id, &eng);
+        assert_eq!(toggled["period"], "weekly");
+        assert_eq!(toggled["weekday"], 5);
+        let m = eng.upsert_schedule(&json!({"project_id":"p1","kind":"daily_report","time_of_day":"08:00","period":"monthly","monthday":15})).unwrap();
+        let mid = m["id"].as_str().unwrap().to_string();
+        assert_eq!(row(&mid, &eng)["monthday"], 15);
+        assert!(eng.upsert_schedule(&json!({"project_id":"p1","kind":"daily_report","time_of_day":"08:00","period":"monthly","monthday":31})).is_err());
+        assert!(eng.upsert_schedule(&json!({"project_id":"p1","kind":"daily_report","time_of_day":"08:00","period":"yearly"})).is_err());
+        assert!(eng.answer_question("no-such-id", &json!({})).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

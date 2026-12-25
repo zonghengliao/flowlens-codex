@@ -431,7 +431,7 @@ fn main() {
         })),
         "search" => Ok(eng.global_search(&arg(&args, "--q").unwrap_or_default())),
         "portfolio" => Ok(eng.portfolio_overview()),
-        "weekly-report" => Ok(eng.weekly_report()),
+        "weekly-report" => Ok(eng.weekly_report_with_ai()),
         "export-weekly" => eng.export_weekly_report(),
         "schedule-restore" => eng.schedule_restore(&arg(&args, "--name").unwrap_or_default()),
         "task-diff" => Ok(eng.task_diff(&arg(&args, "--id").unwrap_or_default())),

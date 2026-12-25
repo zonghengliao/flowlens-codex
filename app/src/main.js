@@ -98,7 +98,7 @@ function statusPill(st) {
 }
 
 // ---------- 主题（亮 / 暗 · 写入 localStorage，首屏由 index.html 内联脚本预置） ----------
-const APPROVAL_KIND = { command: '命令执行', file_change: '文件修改', network: '网络访问', other: '其他' };
+const APPROVAL_KIND = { command: '命令执行', file_change: '文件修改', network: '网络访问', other: '其他', question: 'Agent 提问' };
 const THEME_KEY = 'flc.theme';
 function getTheme() { return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'; }
 function setTheme(t, persist = true) {
@@ -270,9 +270,9 @@ function renderApprovalAlert() {
     <span class="aa-title">${esc(a.task_title || a.task_id)} · ${esc(APPROVAL_KIND[a.kind] || a.kind)} · ${a.risk === 'high' ? '高风险' : '中风险'}</span>
     <code class="aa-pre" title="${esc(summary)}">${esc(summary)}</code>
     <span class="aa-acts">
-      <button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">${IC.check} 允许一次</button>
-      <button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">${IC.x} 拒绝</button>
-      <button class="btn ghost sm" data-act="goto-approvals">去审批页 →</button>
+      ${a.kind === 'question' ? '' : `<button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">${IC.check} 允许一次</button>
+      <button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">${IC.x} 拒绝</button>`}
+      <button class="btn ghost sm" data-act="goto-approvals">${a.kind === 'question' ? '去回答 →' : '去审批页 →'}</button>
       <button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">看任务</button>
       <button class="xbtn sm" data-act="dismiss-alert" title="收起提醒（审批不会被自动处理）">${IC.x}</button>
     </span>
@@ -733,6 +733,25 @@ function renderBoard() {
 
 // ---------- 审批 ----------
 
+function renderQuestionFields(a) {
+  const req = (() => { try { return typeof a.request === 'string' ? JSON.parse(a.request) : a.request; } catch { return null; } })();
+  const qs = (req && Array.isArray(req.questions)) ? req.questions : [];
+  if (!qs.length) return `<div class="hint">问题数据为空，可直接回空答案。</div>`;
+  return qs.map((q, i) => {
+    const qid = String(q.id || ('q' + i));
+    const opts = (q.options || []).map((o, k) => {
+      const label = typeof o === 'string' ? o : (o.label || '');
+      const desc = typeof o === 'object' ? (o.description || '') : '';
+      return `<label style="display:block;margin:3px 0"><input type="radio" name="q_${esc(a.id)}_${esc(qid)}" value="${esc(label)}" data-qgroup="${esc(qid)}" /> ${esc(label)}${desc ? ` <span class="hint">${esc(desc)}</span>` : ''}</label>`;
+    }).join('');
+    return `<div class="q-field" data-qgroup="${esc(qid)}" style="margin:8px 0;padding:8px;border:1px solid var(--border);border-radius:8px">
+      ${q.header ? `<div class="chip" style="margin-bottom:4px">${esc(q.header)}</div>` : ''}
+      <div style="font-weight:500;margin-bottom:4px">${esc(q.question || '')}</div>
+      ${opts}
+      <input class="inp q-other" data-qother="${esc(qid)}" placeholder="其他/补充回答（选填）" ${q.isSecret ? 'type="password"' : ''} />
+    </div>`;
+  }).join('');
+}
 function renderApprovals() {
   if (!S.projects.length) return renderOnboard();
   const all = S.approvals || [];
@@ -744,12 +763,12 @@ function renderApprovals() {
     return `<div class="appr pending">
       <div class="ah"><span class="chip amber">${IC.approvals} 待审批</span><span class="chip ${a.risk === 'high' ? 'red' : 'amber'}">${a.risk === 'high' ? '高风险' : '中风险'}</span><span class="chip">${klabel}</span><span class="t">${esc(a.task_title || a.task_id)}</span><span class="chip mono" style="margin-left:auto">${esc(a.id)}</span></div>
       <pre>${esc(summary)}</pre>
-      <div class="aa">
+      ${a.kind === 'question' ? `<div class="q-box">${renderQuestionFields(a)}<div class="aa"><button class="btn primary sm" data-act="answer-question" data-id="${esc(a.id)}">提交回答</button><button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">查看任务 →</button></div></div>` : `<div class="aa">
         <button class="btn good sm" data-act="approve" data-id="${esc(a.id)}" data-decision="accept">${IC.check} 允许一次</button>
         <button class="btn sm" data-act="approve" data-id="${esc(a.id)}" data-decision="acceptForSession">本会话允许</button>
         <button class="btn danger sm" data-act="approve" data-id="${esc(a.id)}" data-decision="decline">${IC.x} 拒绝</button>
         <button class="btn ghost sm" data-act="open-task" data-id="${esc(a.task_id)}">查看任务 →</button>
-      </div>
+      </div>`}
     </div>`;
   }).join('') || `<div class="glass empty" style="padding:50px 20px"><div style="font-size:30px;margin-bottom:8px">🛡️</div>没有待审批的请求。引擎请求执行命令或改文件时，会停在这里等你拍板。</div>`;
 
@@ -1437,7 +1456,7 @@ async function submitForm(form) {
   } else if (f === 'chat') {
     await sendChat();
   } else if (f === 'settings') {
-    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), daily_budget_cost_usd: g('daily_budget_cost_usd'), weekly_report_auto: document.getElementById('weeklyAutoChk')?.checked ? '1' : '0', auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false', wip_global: g('wip_global'), wip_per_project: g('wip_per_project'), webhook_url: g('webhook_url') };
+    const payload = { data_dir: g('data_dir'), codex_bin: g('codex_bin'), codex_args: g('codex_args'), daily_budget_tokens: g('daily_budget_tokens'), daily_budget_cost_usd: g('daily_budget_cost_usd'), weekly_report_auto: document.getElementById('weeklyAutoChk')?.checked ? '1' : '0', weekly_report_push: document.getElementById('weeklyPushChk')?.checked ? '1' : '0', auto_pre_review: document.querySelector('input[name="auto_pre_review"]')?.checked ? 'true' : 'false', wip_global: g('wip_global'), wip_per_project: g('wip_per_project'), webhook_url: g('webhook_url') };
     try {
       const r = await inv('update_settings', payload);
       S.settings = await inv('settings_info');
@@ -1777,7 +1796,10 @@ async function act(name, el, ev) {
         const goal = ((document.getElementById('schGoal') || {}).value || '').trim();
         if (!S.projectId) { toast('请先选择项目', 'err'); break; }
         const night_only = !!((document.getElementById('schNight') || {}).checked);
-        await inv('upsert_schedule', { project_id: S.projectId, kind, time_of_day, name, goal, enabled: true, night_only });
+        const period = (document.getElementById('schPeriod') || {}).value || 'daily';
+        const weekday = Number((document.getElementById('schWeekday') || {}).value || 1);
+        const monthday = Number((document.getElementById('schMonthday') || {}).value || 1);
+        await inv('upsert_schedule', { project_id: S.projectId, kind, time_of_day, name, goal, enabled: true, night_only, period, weekday, monthday });
         S.schedules = await inv('list_schedules', { project_id: S.projectId });
         S.settingsDirty = true;
         renderMain(); toast('已添加定时项', 'ok');
@@ -2072,6 +2094,22 @@ async function act(name, el, ev) {
     case 'interrupt': {
       if (!(await askConfirm('确定中断当前运行？任务会进入阻塞，可重新派发。', { title: '中断运行', okLabel: '中断运行' }))) break;
       try { await inv('interrupt_run', { run_id: el.dataset.run }); toast('已发送中断请求', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); }
+      break;
+    }
+    case 'answer-question': {
+      const box = el.closest('.q-box');
+      const answers = {};
+      if (box) {
+        box.querySelectorAll('.q-field').forEach((f) => {
+          const qid = f.dataset.qgroup;
+          const picked = f.querySelector('input[type="radio"]:checked');
+          const other = (f.querySelector('.q-other')?.value || '').trim();
+          const val = other || (picked ? picked.value : '');
+          answers[qid] = { answers: [val] };
+        });
+      }
+      el.disabled = true;
+      try { await inv('answer_question', { payload: { approval_id: id, answers } }); toast('回答已提交', 'ok'); await tick(); } catch (e) { toast(String(e), 'err'); el.disabled = false; }
       break;
     }
     case 'approve': {
@@ -2486,12 +2524,14 @@ function renderSettings() {
       <div class="set-card" id="scheduleCard">
         <h3>定时计划</h3>
         <div class="set-desc">到点自动执行，每个定时项每天只跑一次；应用开着时每分钟检查一次。${S.projectId ? '' : '先选一个项目。'}</div>
-        ${(S.schedules || []).length ? `<div class="bk-list">${S.schedules.map((x) => `<div class="bk-row"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="sch-ck" data-id="${esc(x.id)}" ${x.enabled ? 'checked' : ''}/><span>${esc(x.name || ({ daily_plan: '每日推进任务', daily_report: '生成日报', project_health: '项目体检' }[x.kind] || x.kind))}</span></label><span class="mono">${esc(x.time_of_day || '09:00')}</span>${x.night_only ? '<span class="chip">夜间</span>' : ''}<span class="hint">${x.last_run_at ? esc(relTimeStable(x.last_run_at)) : '未运行'}</span><button type="button" class="btn ghost sm" data-act="del-schedule" data-id="${esc(x.id)}">删除</button></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有定时项。</div>'}
+        ${(S.schedules || []).length ? `<div class="bk-list">${S.schedules.map((x) => `<div class="bk-row"><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="sch-ck" data-id="${esc(x.id)}" ${x.enabled ? 'checked' : ''}/><span>${esc(x.name || ({ daily_plan: '每日推进任务', daily_report: '生成日报', project_health: '项目体检' }[x.kind] || x.kind))}</span></label><span class="mono">${esc(x.time_of_day || '09:00')}</span>${x.period === 'weekly' ? `<span class="chip">每${['','一','二','三','四','五','六','日'][x.weekday || 1]}</span>` : x.period === 'monthly' ? `<span class="chip">每月 ${x.monthday || 1} 号</span>` : ''}${x.night_only ? '<span class="chip">夜间</span>' : ''}<span class="hint">${x.last_run_at ? esc(relTimeStable(x.last_run_at)) : '未运行'}</span><button type="button" class="btn ghost sm" data-act="del-schedule" data-id="${esc(x.id)}">删除</button></div>`).join('')}</div>` : '<div class="hint" style="margin-top:6px">还没有定时项。</div>'}
         <div class="set-grid" style="margin-top:12px">
           <div class="field"><label>类型</label><select class="inp" id="schKind"><option value="daily_plan">每日推进任务</option><option value="daily_report">生成日报</option><option value="project_health">项目体检</option></select></div>
           <div class="field"><label>执行时间 <span class="hint">HH:MM（本地时间）</span></label><input class="inp mono" id="schTime" value="09:00" /></div>
           <div class="field"><label>名称 <span class="hint">可留空</span></label><input class="inp" id="schName" placeholder="例如：每日推进" /></div>
           <div class="field"><label>目标 / 说明 <span class="hint">daily_plan 时作为子任务简报</span></label><input class="inp" id="schGoal" placeholder="可选" /></div>
+          <div class="field"><label>周期</label><select class="inp" id="schPeriod"><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option></select></div>
+          <div class="field"><label>每周几 / 每月几号 <span class="hint">周几用左框(1=周一)，每月用右框(1–28)</span></label><div style="display:flex;gap:6px"><select class="inp" id="schWeekday"><option value="1">周一</option><option value="2">周二</option><option value="3">周三</option><option value="4">周四</option><option value="5">周五</option><option value="6">周六</option><option value="7">周日</option></select><input class="inp mono" id="schMonthday" type="number" min="1" max="28" value="1" style="width:80px"/></div></div>
           <div class="field"><label>时段</label><label style="display:flex;gap:6px;align-items:center;font-size:13px;height:34px"><input type="checkbox" id="schNight"/> 仅夜间（22:00–07:00）</label></div>
         </div>
         <div class="set-foot">
@@ -2511,6 +2551,7 @@ function renderSettings() {
           <button type="button" class="btn sm" data-act="weekly-export">导出全局周报</button>
         </div>
         <label class="check-line" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="weeklyAutoChk" ${st.weekly_report_auto !== false ? 'checked' : ''}/> 每 7 天自动生成全局周报到 exports 目录 <span class="hint">上次：${st.weekly_report_last ? clockTime(Number(st.weekly_report_last)) : '还没有'}</span></label>
+        <label class="check-line" style="display:flex;gap:8px;align-items:center;margin-top:6px"><input type="checkbox" id="weeklyPushChk" ${st.weekly_report_push !== false ? 'checked' : ''}/> 周报生成后推送通知（走已配置的 Webhook）</label>
         <div class="set-foot" style="justify-content:flex-start">
           <button type="button" class="btn sm" data-act="project-health">项目体检</button>
           <button type="button" class="btn sm" data-act="verify-backup">备份一致性校验</button>
@@ -2544,7 +2585,7 @@ function bind() {
       const sid = e.target.dataset.id;
       const cur = (S.schedules || []).find((x) => x.id === sid) || {};
       try {
-        await inv('upsert_schedule', { id: sid, project_id: S.projectId, name: cur.name || '', kind: cur.kind, time_of_day: cur.time_of_day || '09:00', goal: cur.goal || '', enabled: e.target.checked, night_only: !!cur.night_only });
+        await inv('upsert_schedule', { id: sid, project_id: S.projectId, name: cur.name || '', kind: cur.kind, time_of_day: cur.time_of_day || '09:00', goal: cur.goal || '', enabled: e.target.checked, night_only: !!cur.night_only, period: cur.period || 'daily', weekday: cur.weekday || 1, monthday: cur.monthday || 1 });
         S.schedules = await inv('list_schedules', { project_id: S.projectId });
         S.settingsDirty = true; renderMain();
       } catch (err) { toast(String(err.message || err), 'err'); }

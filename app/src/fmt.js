@@ -105,6 +105,11 @@ export function sortTasksByTree(tasks) {
 /** 审批请求摘要：尽量提取命令 / 文件改动 */
 export function summarizeApproval(kind, req) {
   if (!req) return '';
+  if (kind === 'question' && Array.isArray(req.questions)) {
+    return req.questions
+      .map((q) => `${q.header ? `[${q.header}] ` : ''}${q.question || ''}${Array.isArray(q.options) ? '\n选项：' + q.options.map((o) => o.label || o).join(' / ') : ''}`)
+      .join('\n');
+  }
   if (kind === 'command') {
     let c = req.command ?? req.commandLine ?? req.cmd;
     if (Array.isArray(c)) c = c.join(' ');

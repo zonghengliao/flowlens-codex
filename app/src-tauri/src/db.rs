@@ -246,7 +246,7 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|e| format!("升级任务表失败: {e}"))?;
     }
     // 旧库升级：运行基线提交（用于 diff 审阅）、项目预算
-    let adds: [(&str, &str, &str); 12] = [
+    let adds: [(&str, &str, &str); 15] = [
         (
             "task_runs",
             "base_commit",
@@ -261,6 +261,21 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             "schedules",
             "night_only",
             "ALTER TABLE schedules ADD COLUMN night_only INTEGER DEFAULT 0",
+        ),
+        (
+            "schedules",
+            "period",
+            "ALTER TABLE schedules ADD COLUMN period TEXT DEFAULT 'daily'",
+        ),
+        (
+            "schedules",
+            "weekday",
+            "ALTER TABLE schedules ADD COLUMN weekday INTEGER DEFAULT 1",
+        ),
+        (
+            "schedules",
+            "monthday",
+            "ALTER TABLE schedules ADD COLUMN monthday INTEGER DEFAULT 1",
         ),
         (
             "tasks",
@@ -400,6 +415,7 @@ CREATE TABLE IF NOT EXISTS schedules (
   kind TEXT NOT NULL DEFAULT 'daily_plan', time_of_day TEXT DEFAULT '09:00',
   goal TEXT DEFAULT '', enabled INTEGER DEFAULT 1, last_run_at INTEGER,
   night_only INTEGER DEFAULT 0,
+  period TEXT DEFAULT 'daily', weekday INTEGER DEFAULT 1, monthday INTEGER DEFAULT 1,
   created_at INTEGER NOT NULL, updated_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS alert_acks (

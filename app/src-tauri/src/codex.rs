@@ -298,13 +298,11 @@ fn read_loop(inner: Arc<SessionInner>, stdout: std::process::ChildStdout) {
                 continue;
             }
             if m == "item/tool/requestUserInput" {
-                // 本版本暂不支持交互式提问：明确拒绝，避免挂死
-                if let Some(n) = idv.as_u64() {
-                    write_raw(
-                        &inner,
-                        json!({"jsonrpc":"2.0","id":n,"error":{"code":-32601,"message":"FlowLens Codex 暂不支持 requestUserInput"}}),
-                    );
-                }
+                handle_question_request(
+                    &inner,
+                    idv.clone(),
+                    msg.get("params").cloned().unwrap_or(Value::Null),
+                );
                 continue;
             }
             if idv.is_number() {
@@ -552,6 +550,79 @@ fn fail_all(inner: &Arc<SessionInner>, reason: &str) {
     if let Some(tx) = inner.signal_tx.lock().unwrap().take() {
         let _ = tx.send(Signal::Broken(reason.to_string()));
     }
+}
+
+/// J1：Codex 交互式提问（requestUserInput）。挂进 approvals（kind=question），
+/// 等人工在审批页回答后把 answers 原样回传给 app-server；超时回空答案避免挂死。
+fn handle_question_request(inner: &Arc<SessionInner>, rpc_id: Value, params: Value) {
+    let qid = new_id("qst");
+    let first = params
+        .pointer("/questions/0/question")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Agent 需要你的回答")
+        .to_string();
+    let (tx, rx) = mpsc::channel::<String>();
+    inner.approvals.lock().unwrap().insert(qid.clone(), tx);
+    {
+        if let Ok(c) = inner.db.lock() {
+            let _ = c.execute(
+                "INSERT INTO approvals(id, task_id, run_id, rpc_id, kind, request_json, risk, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![qid, inner.task_id, inner.run_id, rpc_id.as_i64(), "question", params.to_string(), "low", "pending", now()],
+            );
+            db::event(
+                &c,
+                Some(&inner.task_id),
+                Some(&inner.run_id),
+                "approval",
+                "agent",
+                json!({"approval_id": qid, "method": "item/tool/requestUserInput", "kind": "question", "request": params}),
+            );
+        }
+        crate::engine::fire_webhook(
+            &inner.db,
+            "question",
+            Some(&inner.task_id),
+            &format!("Agent 需要你回答：{first}"),
+        );
+    }
+    emit(
+        &inner.app,
+        json!({"type":"approval","run_id":inner.run_id,"task_id":inner.task_id,"approval_id":qid,"kind":"question"}),
+    );
+    let inner2 = inner.clone();
+    let id2 = qid.clone();
+    std::thread::spawn(move || {
+        let (raw, timed_out) = match rx.recv_timeout(Duration::from_secs(1800)) {
+            Ok(a) => (a, false),
+            Err(_) => ("{}".to_string(), true),
+        };
+        inner2.approvals.lock().unwrap().remove(&id2);
+        let answers: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        if let Ok(c) = inner2.db.lock() {
+            let _ = c.execute(
+                "UPDATE approvals SET status=?, decided_by='human', decided_at=?, note=? WHERE id=?",
+                params![if timed_out { "expired" } else { "allowed_once" }, now(), if timed_out { "超时未回答".to_string() } else { raw.clone() }, id2],
+            );
+            db::event(
+                &c,
+                Some(&inner2.task_id),
+                Some(&inner2.run_id),
+                "approval_decision",
+                "human",
+                json!({"approval_id": id2, "decision": if timed_out { "timeout" } else { &raw }, "kind": "question"}),
+            );
+        }
+        if let Some(n) = rpc_id.as_u64() {
+            write_raw(
+                &inner2,
+                json!({"jsonrpc":"2.0","id":n,"result":{"answers": answers}}),
+            );
+        }
+        emit(
+            &inner2.app,
+            json!({"type":"approval_done","run_id":inner2.run_id,"task_id":inner2.task_id,"approval_id":id2,"kind":"question"}),
+        );
+    });
 }
 
 fn handle_approval_request(inner: &Arc<SessionInner>, rpc_id: Value, method: &str, params: Value) {

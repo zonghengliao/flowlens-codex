@@ -1494,7 +1494,7 @@ impl Engine {
         json!({"projects": rows, "global": g, "generated_at": now()})
     }
 
-    /// I4：全局周报（最近 7 天），Markdown
+    /// I4：全局周报（最近 7 天），Markdown（纯统计，不调模型）
     pub fn weekly_report(&self) -> Value {
         let c = self.db.lock().unwrap();
         let start = now() - 7 * 86400;
@@ -1572,9 +1572,36 @@ impl Engine {
         json!({"text": md, "stats": {"runs": runs, "succeeded": ok_runs, "tokens": tokens, "cost_usd": cost, "done": done_today, "generated_at": now()}})
     }
 
-    /// I4：导出周报到 exports/weekly-YYYYMMDD.md
+    /// J3：带 AI 复盘建议的周报；模型不可用或超时时退回纯统计，不报错
+    pub fn weekly_report_with_ai(&self) -> Value {
+        let mut r = self.weekly_report();
+        let base = r["text"].as_str().unwrap_or("").to_string();
+        let prompt = format!(
+            "下面是一份研发任务的周报统计。只输出 Markdown，不要代码围栏，分两段：\n## 复盘建议（3–5 条，基于数据指出效率/阻塞/失败原因）\n## 下周待办（3 条可执行的具体事项）\n每条一句话，总字数不超过 400 字。不要编造数据。\n\n{}",
+            trim_text(&base, 6000)
+        );
+        let (bin, extra) = self.codex_launch();
+        let cwd = db::data_dir();
+        let ai = match codex::exec_once(&bin, &extra, &cwd, &prompt, Duration::from_secs(90)) {
+            Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+            other => format!(
+                "（AI 复盘生成失败：{}）",
+                other.err().unwrap_or_else(|| "空回复".into())
+            ),
+        };
+        let text = format!(
+            "{}\n\n## AI 复盘建议与下周待办\n{}\n",
+            base.trim_end(),
+            ai.trim_start_matches("## 复盘建议").trim()
+        );
+        r["text"] = json!(text);
+        r["stats"]["ai"] = json!(!ai.starts_with("（AI 复盘生成失败"));
+        r
+    }
+
+    /// I4 + J3：导出带 AI 建议的周报到 exports/weekly-YYYYMMDD.md
     pub fn export_weekly_report(&self) -> Result<Value, String> {
-        let r = self.weekly_report();
+        let r = self.weekly_report_with_ai();
         let dir = db::data_dir().join("exports");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
         let path = dir.join(format!("weekly-{}.md", day_stamp()));
@@ -1607,7 +1634,18 @@ impl Engine {
                 return;
             }
         }
-        let _ = self.export_weekly_report();
+        if let Ok(r) = self.export_weekly_report() {
+            let push = get_setting_raw(&self.db.lock().unwrap(), "weekly_report_push");
+            if push.as_deref() != Some("0") {
+                let path = r["path"].as_str().unwrap_or("");
+                crate::engine::fire_webhook(
+                    &self.db,
+                    "weekly_report",
+                    None,
+                    &format!("周报已生成：{path}（含 AI 复盘建议）"),
+                );
+            }
+        }
     }
 
     /// H3：用量与耗时明细——按项目、按角色、失败原因排行、近 14 天趋势
@@ -3468,6 +3506,27 @@ impl Engine {
         s.respond_approval(approval_id, decision)
     }
 
+    /// J1：回答 Agent 的交互式提问（kind=question），把答案 JSON 回传给 Codex
+    pub fn answer_question(&self, approval_id: &str, answers: &Value) -> Result<(), String> {
+        let run_id: String = {
+            let c = self.db.lock().unwrap();
+            c.query_row(
+                "SELECT run_id FROM approvals WHERE id=? AND status='pending' AND kind='question'",
+                params![approval_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "提问不存在或已回答".to_string())?
+        };
+        let s = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&run_id)
+            .cloned()
+            .ok_or("该运行不在当前进程里执行，无法回答")?;
+        s.respond_approval(approval_id, &answers.to_string())
+    }
+
     /// 找到该任务最近一次成功运行的分支与 worktree（用于验收通过后合并分支）；
     /// 返回 (仓库路径, 默认分支, worktree 路径, 分支名)
     fn run_branch_for_merge(
@@ -3869,8 +3928,8 @@ impl Engine {
     pub fn list_schedules(&self, project_id: &str) -> Value {
         let c = self.db.lock().unwrap();
         let mut out = Vec::new();
-        if let Ok(mut st) = c.prepare("SELECT id,project_id,name,kind,time_of_day,COALESCE(goal,''),enabled,last_run_at,created_at,night_only FROM schedules WHERE project_id=? ORDER BY created_at DESC") {
-            if let Ok(it) = st.query_map(params![project_id], |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "name": db::row_str(r,2), "kind": db::row_str(r,3), "time_of_day": db::row_str(r,4), "goal": db::row_str(r,5), "enabled": r.get::<_, i64>(6).unwrap_or(1) != 0, "last_run_at": r.get::<_, Option<i64>>(7).unwrap_or(None), "created_at": r.get::<_, i64>(8).unwrap_or(0), "night_only": r.get::<_, i64>(9).unwrap_or(0) != 0}))) {
+        if let Ok(mut st) = c.prepare("SELECT id,project_id,name,kind,time_of_day,COALESCE(goal,''),enabled,last_run_at,created_at,night_only,COALESCE(period,'daily'),COALESCE(weekday,1),COALESCE(monthday,1) FROM schedules WHERE project_id=? ORDER BY created_at DESC") {
+            if let Ok(it) = st.query_map(params![project_id], |r| Ok(json!({"id": db::row_str(r,0), "project_id": db::row_str(r,1), "name": db::row_str(r,2), "kind": db::row_str(r,3), "time_of_day": db::row_str(r,4), "goal": db::row_str(r,5), "enabled": r.get::<_, i64>(6).unwrap_or(1) != 0, "last_run_at": r.get::<_, Option<i64>>(7).unwrap_or(None), "created_at": r.get::<_, i64>(8).unwrap_or(0), "night_only": r.get::<_, i64>(9).unwrap_or(0) != 0, "period": db::row_str(r,10), "weekday": r.get::<_, i64>(11).unwrap_or(1), "monthday": r.get::<_, i64>(12).unwrap_or(1)}))) {
                 for x in it.flatten() { out.push(x); }
             }
         }
@@ -3907,6 +3966,42 @@ impl Engine {
         if !valid_hhmm(tod) {
             return Err("时间格式应为 HH:MM".into());
         }
+        let c = self.db.lock().unwrap();
+        let (old_period, old_wd, old_md): (String, i64, i64) = c
+            .query_row(
+                "SELECT COALESCE(period,'daily'), COALESCE(weekday,1), COALESCE(monthday,1) FROM schedules WHERE id=?",
+                params![id],
+                |r| Ok((db::row_str(r, 0), r.get(1).unwrap_or(1), r.get(2).unwrap_or(1))),
+            )
+            .unwrap_or(("daily".into(), 1, 1));
+        let has_period = p
+            .get("period")
+            .and_then(|v| v.as_str())
+            .map(|x| !x.is_empty())
+            .unwrap_or(false);
+        let period = p
+            .get("period")
+            .and_then(|v| v.as_str())
+            .map(|x| x.to_string())
+            .filter(|x| !x.is_empty())
+            .unwrap_or(old_period);
+        if !["daily", "weekly", "monthly"].contains(&period.as_str()) {
+            return Err("周期只能是 daily / weekly / monthly".into());
+        }
+        let weekday: i64 = p
+            .get("weekday")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(if has_period { 1 } else { old_wd });
+        if !(1..=7).contains(&weekday) {
+            return Err("每周执行日要填 1(周一)–7(周日)".into());
+        }
+        let monthday: i64 = p
+            .get("monthday")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(if has_period { 1 } else { old_md });
+        if !(1..=28).contains(&monthday) {
+            return Err("每月执行日要填 1–28".into());
+        }
         let goal = p.get("goal").and_then(|v| v.as_str()).unwrap_or("");
         let night_only = p
             .get("night_only")
@@ -3924,16 +4019,15 @@ impl Engine {
                     .unwrap_or(true)
             })
             .unwrap_or(true);
-        let c = self.db.lock().unwrap();
         let ts = now();
         if p.get("id")
             .and_then(|v| v.as_str())
             .map(|x| !x.is_empty())
             .unwrap_or(false)
         {
-            c.execute("UPDATE schedules SET name=?,kind=?,time_of_day=?,goal=?,enabled=?,night_only=?,updated_at=? WHERE id=?", params![name, kind, tod, goal, enabled as i64, night_only as i64, ts, id]).map_err(|e| e.to_string())?;
+            c.execute("UPDATE schedules SET name=?,kind=?,time_of_day=?,goal=?,enabled=?,night_only=?,period=?,weekday=?,monthday=?,updated_at=? WHERE id=?", params![name, kind, tod, goal, enabled as i64, night_only as i64, period, weekday, monthday, ts, id]).map_err(|e| e.to_string())?;
         } else {
-            c.execute("INSERT INTO schedules(id,project_id,name,kind,time_of_day,goal,enabled,night_only,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", params![id, project_id, name, kind, tod, goal, enabled as i64, night_only as i64, ts, ts]).map_err(|e| e.to_string())?;
+            c.execute("INSERT INTO schedules(id,project_id,name,kind,time_of_day,goal,enabled,night_only,period,weekday,monthday,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", params![id, project_id, name, kind, tod, goal, enabled as i64, night_only as i64, period, weekday, monthday, ts, ts]).map_err(|e| e.to_string())?;
         }
         Ok(json!({"id": id}))
     }
@@ -3959,7 +4053,7 @@ impl Engine {
                 let _ = c.execute("UPDATE approvals SET status='expired', decided_by='system', decided_at=?, note=? WHERE status='pending' AND created_at < ?", params![now(), format!("审批超时（超过 {mins} 分钟）自动拒绝"), cutoff]);
             }
             let mut out = Vec::new();
-            if let Ok(mut st) = c.prepare("SELECT id,project_id,kind,COALESCE(goal,''),COALESCE(name,'') FROM schedules WHERE enabled=1 AND (night_only=0 OR CAST(strftime('%H','now','localtime') AS INTEGER) < 7 OR CAST(strftime('%H','now','localtime') AS INTEGER) >= 22) AND strftime('%H:%M','now','localtime') >= time_of_day AND (last_run_at IS NULL OR last_run_at < CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER))") {
+            if let Ok(mut st) = c.prepare("SELECT id,project_id,kind,COALESCE(goal,''),COALESCE(name,'') FROM schedules WHERE enabled=1 AND (night_only=0 OR CAST(strftime('%H','now','localtime') AS INTEGER) < 7 OR CAST(strftime('%H','now','localtime') AS INTEGER) >= 22) AND strftime('%H:%M','now','localtime') >= time_of_day AND (last_run_at IS NULL OR last_run_at < CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER)) AND (COALESCE(period,'daily')='daily' OR (period='weekly' AND CAST(strftime('%w','now','localtime') AS INTEGER)=COALESCE(weekday,1)%7) OR (period='monthly' AND CAST(strftime('%d','now','localtime') AS INTEGER)=COALESCE(monthday,1)))") {
                 if let Ok(it) = st.query_map([], |r| Ok((db::row_str(r,0), db::row_str(r,1), db::row_str(r,2), db::row_str(r,3), db::row_str(r,4)))) {
                     for x in it.flatten() { out.push(x); }
                 }
@@ -7389,6 +7483,9 @@ impl Engine {
         v["weekly_report_auto"] = json!(
             get_setting_raw(&self.db.lock().unwrap(), "weekly_report_auto").as_deref() != Some("0")
         );
+        v["weekly_report_push"] = json!(
+            get_setting_raw(&self.db.lock().unwrap(), "weekly_report_push").as_deref() != Some("0")
+        );
         v
     }
 
@@ -7499,6 +7596,7 @@ impl Engine {
                 "daily_budget_tokens",
                 "daily_budget_cost_usd",
                 "weekly_report_auto",
+                "weekly_report_push",
                 "auto_pre_review",
                 "webhook_url",
                 "wip_global",
